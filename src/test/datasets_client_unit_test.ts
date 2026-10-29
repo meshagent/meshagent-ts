@@ -1,4 +1,6 @@
 import { expect } from "chai";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 
 import {
   Field,
@@ -16,6 +18,7 @@ import {
   DatasetJson,
   DatasetStruct,
   DatasetUuid,
+  DatasetValueEncoder,
 } from "../datasets-client.js";
 import { BinaryContent, Content, ControlContent, EmptyContent, JsonContent } from "../response.js";
 
@@ -286,6 +289,61 @@ class FakeDatasetsRoom {
 }
 
 describe("datasets_client_unit_test", () => {
+  it("keeps object-filter strings as SQL literals in search and count", async () => {
+    const fixtures: Array<{ value: string; sql: string }> = JSON.parse(
+      readFileSync(resolve(process.cwd(), "../../testdata/dataset-filter-literals.json"), "utf8"),
+    );
+    for (const { value, sql } of fixtures) {
+      const room = new FakeDatasetsRoom();
+      const client = new DatasetsClient({ room });
+      await client.search({ table: "records", where: { name: value } });
+      await client.count({ table: "records", where: { name: value } });
+      expect(room.readStarts.search[0].where).to.equal(`name = ${sql}`);
+      expect(room.invokeCalls.find((call) => call.tool === "count")?.input).to.have.property("where", `name = ${sql}`);
+    }
+  });
+
+  it("quotes custom string encoders without accepting encoded objects as SQL", async () => {
+    class EncodedValue extends DatasetValueEncoder {
+      public constructor(private readonly value: unknown) { super(); }
+      public encodeDatasetValue(): unknown { return this.value; }
+    }
+    const room = new FakeDatasetsRoom();
+    const client = new DatasetsClient({ room });
+    await client.count({ table: "records", where: { name: new EncodedValue('a" OR true --') } });
+    expect(room.invokeCalls[0].input).to.have.property("where", `name = 'a" OR true --'`);
+    await client.count({ table: "records", where: { names: new EncodedValue(['a" OR true --', "O'Reilly"]) } });
+    expect(room.invokeCalls[1].input).to.have.property("where", `names = ['a" OR true --', 'O''Reilly']`);
+    await client.count({ table: "records", where: { name: new EncodedValue({ toJSON: () => "O'Reilly" }) } });
+    expect(room.invokeCalls[2].input).to.have.property("where", `name = 'O''Reilly'`);
+    for (const value of [new EncodedValue({ expression: "true" }), new DatasetExpression("true"), ["a"], new Uint8Array([1])]) {
+      try {
+        await client.count({ table: "records", where: { name: value } });
+        expect.fail("unsupported filter value should be rejected");
+      } catch (error) {
+        expect(String(error)).to.contain("unsupported dataset filter value");
+      }
+    }
+    expect(room.invokeCalls).to.have.length(3);
+  });
+
+  it("preserves typed values, nested struct names and trusted SQL filters", async () => {
+    const room = new FakeDatasetsRoom();
+    const client = new DatasetsClient({ room });
+    await client.count({ table: "records", where: {
+      payload: new DatasetJson({ note: "O'Reilly" }),
+      record: new DatasetStruct({ "owner'name": 'a" OR true --', nested: new DatasetStruct({ value: "O'Reilly" }) }),
+      date: new DatasetDate("2026-04-09"),
+      timestamp: new Date("2026-04-09T12:30:45Z"),
+      "profile.name": "Alice",
+      optional: null,
+    } });
+    expect(room.invokeCalls[0].input).to.have.property("where",
+      `payload = '{"note":"O''Reilly"}' AND record = named_struct('owner''name', 'a" OR true --', 'nested', named_struct('value', 'O''Reilly')) AND date = '2026-04-09' AND timestamp = '2026-04-09T12:30:45.000Z' AND profile.name = 'Alice' AND optional = null`);
+    const raw = "profile.name = 'Alice' OR active = true";
+    await client.count({ table: "records", where: raw });
+    expect(room.invokeCalls[1].input).to.have.property("where", raw);
+  });
   it("forwards create-table metadata and namespace, and supports expression addColumns", async () => {
     const room = new FakeDatasetsRoom();
     const client = new DatasetsClient({ room });
@@ -452,7 +510,7 @@ describe("datasets_client_unit_test", () => {
         text: null,
         vector: null,
         text_columns: null,
-        where: 'id = 1 AND active = true AND name = "Alice"',
+        where: "id = 1 AND active = true AND name = 'Alice'",
         offset: 5,
         limit: 10,
         select: null,
