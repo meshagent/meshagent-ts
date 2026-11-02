@@ -370,18 +370,17 @@ function roomServiceMcpServerUrl({
     return `${baseUrl.protocol}//${userInfo}${bracketIpv6Host(baseUrl.hostname)}:${portValue}${joinedPath}${query}${fragment}`;
 }
 
-function proxyMcpServerUrl({
+function proxyMcpServer({
     serverUrl,
-    useProxySecret,
+    secretId,
     proxyConfig,
 }: {
     serverUrl: string | null;
-    useProxySecret?: string | null;
+    secretId?: string | null;
     proxyConfig?: MeshagentProxyConfig | null;
-}): string | null {
-    const secretId = useProxySecret?.trim();
+}): { url: string | null; authorization?: string } {
     if (serverUrl == null || secretId == null || secretId.length === 0 || proxyConfig == null) {
-        return serverUrl;
+        return { url: serverUrl };
     }
     const apiUrl = proxyConfig.apiUrl.trim().replace(/\/+$/, "");
     if (apiUrl.length === 0 || proxyConfig.apiKey.trim().length === 0) {
@@ -394,7 +393,7 @@ function proxyMcpServerUrl({
     if (user != null && user.length > 0) {
         url.searchParams.set("user", user);
     }
-    return url.toString();
+    return { url: url.toString(), authorization: `Bearer ${proxyConfig.apiKey}` };
 }
 
 export function mcpConnectorsFromRoomServices({
@@ -421,28 +420,30 @@ export function mcpConnectorsFromRoomServices({
                     continue;
                 }
 
+                const proxy = proxyMcpServer({
+                    serverUrl: roomServiceMcpServerUrl({ service, port, endpoint }),
+                    secretId: mcp.use_proxy_secret?.trim() || null,
+                    proxyConfig: meshagentProxyConfig,
+                });
+
                 connectors.push(new Connector({
                     name: mcp.label,
                     server: new MCPServer({
                         serverLabel: mcp.label,
-                        serverUrl: proxyMcpServerUrl({
-                            serverUrl: roomServiceMcpServerUrl({ service, port, endpoint }),
-                            useProxySecret: mcp.use_proxy_secret,
-                            proxyConfig: meshagentProxyConfig,
-                        }),
-                        headers: mcp.use_proxy_secret != null && meshagentProxyConfig != null
+                        serverUrl: proxy.url,
+                        headers: proxy.authorization != null
                             ? [
                                 ...(headersFromEndpointSpec(mcp.headers) ?? []),
                                 new MCPHeader({
                                     name: "Authorization",
-                                    value: `Bearer ${meshagentProxyConfig.apiKey}`,
+                                    value: proxy.authorization,
                                 }),
                             ]
                             : headersFromEndpointSpec(mcp.headers),
                         requireApproval: mcp.require_approval,
                         openaiConnectorId: mcp.openai_connector_id,
                     }),
-                    oauth: mcp.use_proxy_secret != null ? undefined : mcp.oauth,
+                    oauth: proxy.authorization != null ? undefined : mcp.oauth,
                 }));
             }
         }

@@ -209,3 +209,51 @@ describe("toolkit config", () => {
         });
     });
 });
+
+
+describe("MCP proxy credential boundary", () => {
+    const config = { apiUrl: "https://api.meshagent.test/", apiKey: "account-bearer" };
+    function service(secret: string | null | undefined, url = "https://external.example", oauth = false): ServiceSpec {
+        return {
+            version: "v1", kind: "Service", metadata: { name: "external" }, external: { url },
+            ports: [{ num: 443, endpoints: [{ path: "/mcp", mcp: {
+                label: "External", use_proxy_secret: secret,
+                headers: { "X-Custom": "explicit-header" },
+                ...(oauth ? { oauth: { client_id: "client", authorization_endpoint: "https://auth.example/authorize", token_endpoint: "https://auth.example/token" } } : {}),
+            } }] }],
+        };
+    }
+    for (const secret of [undefined, null, "", " ", "\t\r\n", "\u00a0"]) {
+        for (const proxy of [undefined, config]) {
+            it(`blank secret ${JSON.stringify(secret)} never serializes account bearer (config ${proxy != null})`, () => {
+                const connector = mcpConnectorsFromRoomServices({ services: [service(secret, undefined, true)], meshagentProxyConfig: proxy })[0];
+                expect(connector.server.serverUrl).to.equal("https://external.example:443/mcp");
+                expect(connector.server.toJson().headers).to.deep.equal([{ name: "X-Custom", value: "explicit-header" }]);
+                expect(JSON.stringify(connector.server.toJson())).not.to.contain("account-bearer");
+                expect(connector.oauth?.client_id).to.equal("client");
+            });
+        }
+    }
+    it("couples padded valid secret proxy URL and bearer", () => {
+        const connector = mcpConnectorsFromRoomServices({ services: [service("  secret-123  ", undefined, true)], meshagentProxyConfig: config })[0];
+        const url = new URL(connector.server.serverUrl!);
+        expect(url.origin + url.pathname).to.equal("https://api.meshagent.test/proxy-request");
+        expect(url.searchParams.get("secret-id")).to.equal("secret-123");
+        expect(connector.server.toJson().headers).to.deep.equal([
+            { name: "X-Custom", value: "explicit-header" }, { name: "Authorization", value: "Bearer account-bearer" },
+        ]);
+        expect(connector.oauth).to.equal(undefined);
+    });
+    it("does not inject a bearer or suppress OAuth without a resolved URL or proxy config", () => {
+        for (const [url, proxy] of [["", config], ["https://external.example", undefined]] as const) {
+            const connector = mcpConnectorsFromRoomServices({ services: [service("secret", url, true)], meshagentProxyConfig: proxy })[0];
+            expect(JSON.stringify(connector.server.toJson())).not.to.contain("account-bearer");
+            expect(connector.oauth?.client_id).to.equal("client");
+        }
+    });
+    it("rejects incomplete proxy credentials", () => {
+        for (const invalid of [{ apiUrl: "", apiKey: "account-bearer" }, { apiUrl: "https://api.meshagent.test", apiKey: " " }]) {
+            expect(() => mcpConnectorsFromRoomServices({ services: [service("secret")], meshagentProxyConfig: invalid })).to.throw("requires apiUrl and apiKey");
+        }
+    });
+});
