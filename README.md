@@ -271,3 +271,9 @@ when initial connection is denied. Denial uses
 `invalid_anonymous_authorization_response`. Connection failures during refresh
 retain the reason in the existing connection lifecycle notifications. A denied
 refresh stops automatic retries; transient failures retain the usual retry behavior.
+
+## Participant-token renewal
+
+Use `roomConnectionTokenProvider(connection, authorize)` as the `tokenProvider` in `WebSocketClientProtocol.createFactory({url: connection.roomUrl, tokenProvider})`. The helper consumes the initial authorization once, then invokes `authorize` on each reconnect. Use a current account/session or authorized issuer and return the same project, room, and URL. Denied authorization never falls back to the previous token. Create a new connection if the target URL changes.
+
+Expiration and not-before checks remain enforced with no implicit clock skew. Renewal requires current authority; exchanging a participant token preserves its expiry and revocation bindings. See [participant token lifetime documentation](../meshagent-docs/rest_api/participant_tokens.mdx).

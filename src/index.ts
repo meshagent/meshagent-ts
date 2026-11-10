@@ -16,6 +16,7 @@ export * from './oauth-scopes.js';
 export * from './participant-token.js';
 export * from './participant.js';
 export * from './protocol.js';
+export * from './room-connection-token-provider.js';
 export * from './queues-client.js';
 export * from './requirement.js';
 export * from './response.js';

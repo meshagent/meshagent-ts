@@ -7,7 +7,7 @@ import { Schema, Table, tableFromIPC, tableToIPC } from "apache-arrow";
  * Adjust or replace with your actual error class if you have one.
  */
 export class RoomException extends Error {
-  constructor(message: string) {
+  constructor(message: string, public readonly statusCode?: number) {
     super(message);
     this.name = "RoomException";
   }
@@ -15,7 +15,7 @@ export class RoomException extends Error {
 
 export class ForbiddenException extends RoomException {
   constructor(message: string) {
-    super(message);
+    super(message, 403);
     this.name = "ForbiddenException";
   }
 }
