@@ -23,7 +23,7 @@ function send(socket: WebSocket, id: number, type: string, data: Record<string, 
 }
 
 describe("account participant token renewal", () => {
-  it("reauthorizes after disconnect and never reuses the expired token", async function () {
+  it("reauthorizes after disconnect and never reuses the expired token", async function (this: Mocha.Context) {
     this.timeout(5000);
     const secret = new TextEncoder().encode("test-signing-secret-at-least-32-bytes");
     const issue = (id: string, expires: number) => new SignJWT({ jti: id }).setProtectedHeader({ alg: "HS256" }).setExpirationTime(expires).sign(secret);
