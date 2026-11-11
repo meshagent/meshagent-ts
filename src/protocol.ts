@@ -2,7 +2,7 @@ import type { ClientRequest, IncomingMessage } from "http";
 import WebSocket, { type MessageEvent } from "isomorphic-ws";
 
 import { Completer } from "./completer.js";
-import { encoder, mergeUint8Arrays, unpackMessage } from "./utils.js";
+import { decoder, encoder, mergeUint8Arrays, unpackMessage } from "./utils.js";
 
 class ProtocolMessage {
   public readonly id: number;
@@ -358,26 +358,6 @@ export type MessageHandler = (
 
 export type ProtocolFactory = () => Protocol;
 
-/** Per-peer receive budgets, including assembly and concurrent handlers.
- * Bytes count the UTF-8 message type and payload. */
-export interface ProtocolReceiveLimits {
-  maxMessageBytes: number;
-  maxFragments: number;
-  maxTypeBytes: number;
-  maxPendingBytes: number;
-  maxPendingMessages: number;
-  assemblyTimeoutMs: number;
-}
-
-const defaultReceiveLimits: Readonly<ProtocolReceiveLimits> = Object.freeze({
-  maxMessageBytes: 64 * 1024 * 1024,
-  maxFragments: 65_536,
-  maxTypeBytes: 1024,
-  maxPendingBytes: 128 * 1024 * 1024,
-  maxPendingMessages: 1024,
-  assemblyTimeoutMs: 60_000,
-});
-
 export class Protocol<T extends ProtocolChannel = ProtocolChannel> {
   public readonly channel: T;
   public readonly handlers: Record<string, MessageHandler> = {};
@@ -400,24 +380,8 @@ export class Protocol<T extends ProtocolChannel = ProtocolChannel> {
   private _recvType = "";
   private _recvPackets: Uint8Array[] = [];
 
-  private readonly _receiveLimits: Readonly<ProtocolReceiveLimits>;
-  private _pendingReceiveBytes = 0;
-  private _pendingReceiveMessages = 0;
-  private _recvBytes = 0;
-  private _recvPayloadBytes = 0;
-  private _recvReserved = false;
-  private _assemblyTimer: ReturnType<typeof setTimeout> | null = null;
-  private _receiveErrorHandler?: (error: unknown) => void;
-
-  constructor({ channel, receiveLimits = {} }: { channel: T; receiveLimits?: Partial<ProtocolReceiveLimits> }) {
+  constructor({ channel }: { channel: T }) {
     this.channel = channel;
-    const limits = { ...defaultReceiveLimits, ...receiveLimits };
-    for (const value of Object.values(limits)) {
-      if (!Number.isSafeInteger(value) || value <= 0 || value > 0x7fffffff) {
-        throw new RangeError("protocol receive limits must be positive 32-bit integers");
-      }
-    }
-    this._receiveLimits = Object.freeze(limits);
   }
 
   public get url(): string | null {
@@ -562,7 +526,6 @@ export class Protocol<T extends ProtocolChannel = ProtocolChannel> {
     onDone?: () => void;
     onError?: (error: unknown) => void;
   } = {}): void {
-    if (this._closed) throw new Error("protocol is closed");
     if (this._sendLoop != null) {
       throw new Error("protocol already started");
     }
@@ -570,10 +533,8 @@ export class Protocol<T extends ProtocolChannel = ProtocolChannel> {
       this.addHandler("*", onMessage);
     }
     this._open = true;
-    this._receiveErrorHandler = onError;
     this.channel.start(this.onDataReceived.bind(this), {
       onDone: () => {
-        if (this._done.completed) return;
         this._setCloseState({ kind: ProtocolCloseKind.SERVER });
         this._shutdown();
         if (!this._done.completed) {
@@ -582,7 +543,6 @@ export class Protocol<T extends ProtocolChannel = ProtocolChannel> {
         onDone?.();
       },
       onError: (error: unknown) => {
-        if (this._done.completed) return;
         this._setCloseState({
           kind: ProtocolCloseKind.ERROR,
           reason: error instanceof Error ? error.message : String(error),
@@ -590,8 +550,8 @@ export class Protocol<T extends ProtocolChannel = ProtocolChannel> {
         this._shutdown();
         if (!this._done.completed) {
           this._done.complete(error);
-          onError?.(error);
         }
+        onError?.(error);
       },
     });
     this._sendLoop = this._runSendLoop(onError);
@@ -616,7 +576,6 @@ export class Protocol<T extends ProtocolChannel = ProtocolChannel> {
     }
     this._closed = true;
     this._open = false;
-    this._resetReceive();
     this._send.close();
   }
 
@@ -664,141 +623,93 @@ export class Protocol<T extends ProtocolChannel = ProtocolChannel> {
         this._shutdown();
         if (!this._done.completed) {
           this._done.complete(error);
-          onError?.(error);
         }
+        onError?.(error);
         return;
       }
     }
   }
 
   public onDataReceived(dataPacket: Uint8Array): void {
-    if (this._closed) return;
-    if (dataPacket.byteLength < 12) {
-      this._resetReceive();
-      this._recvState = "error";
-      return;
-    }
     const dataView = new DataView(dataPacket.buffer, dataPacket.byteOffset, dataPacket.byteLength);
     const messageId = dataView.getUint32(4, false) + dataView.getUint32(0, false) * 2 ** 32;
     const packet = dataView.getUint32(8, false);
+
     if (packet !== this._recvPacketId) {
-      this._resetReceive();
       this._recvState = "error";
-      return;
     }
-    const limits = this._receiveLimits;
+
     if (packet === 0) {
-      this._resetReceive();
-      if (dataPacket.byteLength < 16) { this._recvState = "error"; return; }
-      const total = dataView.getUint32(12, false);
-      const typeBytes = dataPacket.byteLength - 16;
-      if (total > limits.maxFragments || typeBytes > limits.maxTypeBytes) {
-        this._failReceive("protocol receive header exceeds limits");
-        return;
-      }
-      if (typeBytes > limits.maxMessageBytes ||
-          typeBytes > limits.maxPendingBytes - this._pendingReceiveBytes ||
-          this._pendingReceiveMessages >= limits.maxPendingMessages) {
-        this._failReceive("protocol receive pending work exceeds limits");
-        return;
-      }
-      try {
-        this._recvType = new TextDecoder("utf-8", { fatal: true }).decode(dataPacket.subarray(16));
-      } catch {
-        this._failReceive("protocol message type is not valid UTF-8");
-        return;
-      }
-      this._recvPacketTotal = total;
-      this._recvMessageId = messageId;
-      this._recvBytes = typeBytes;
-      this._recvReserved = true;
-      this._pendingReceiveBytes += typeBytes;
-      this._pendingReceiveMessages += 1;
-      if (total === 0) {
-        this._completeReceive();
+      if (this._recvState === "ready" || this._recvState === "error") {
+        this._recvPacketTotal = dataView.getUint32(12, false);
+        this._recvMessageId = messageId;
+        this._recvType = decoder.decode(dataPacket.subarray(16));
+
+        if (this._recvPacketTotal === 0) {
+          try {
+            const merged = mergeUint8Arrays(...this._recvPackets);
+            this._recvPackets.length = 0;
+            this._dispatchMessage({ messageId, type: this._recvType, data: merged });
+          } finally {
+            this._recvState = "ready";
+            this._recvPacketId = 0;
+            this._recvType = "";
+            this._recvMessageId = -1;
+          }
+        } else {
+          this._recvPacketId += 1;
+          this._recvState = "processing";
+        }
       } else {
-        this._recvPacketId = 1;
-        this._recvState = "processing";
-        this._assemblyTimer = setTimeout(() => {
-          this._assemblyTimer = null;
-          this._failReceive("protocol receive assembly timed out");
-        }, limits.assemblyTimeoutMs);
+        this._recvState = "error";
+        this._recvPacketId = 0;
       }
       return;
     }
-    if (this._recvState !== "processing" || messageId !== this._recvMessageId) {
-      this._resetReceive();
+
+    if (this._recvState !== "processing") {
       this._recvState = "error";
+      this._recvPacketId = 0;
       return;
     }
-    const chunkBytes = dataPacket.byteLength - 12;
-    if (chunkBytes > limits.maxMessageBytes - this._recvBytes ||
-        chunkBytes > limits.maxPendingBytes - this._pendingReceiveBytes) {
-      this._failReceive("protocol receive message or pending bytes exceed limits");
-      return;
+
+    if (messageId !== this._recvMessageId) {
+      this._recvState = "error";
+      this._recvPacketId = 0;
     }
-    this._recvBytes += chunkBytes;
-    this._recvPayloadBytes += chunkBytes;
-    this._pendingReceiveBytes += chunkBytes;
-    // A view could retain an arbitrarily larger backing buffer supplied by a
-    // custom channel. Retain only the validated fragment bytes.
-    this._recvPackets.push(new Uint8Array(dataPacket.subarray(12)));
+
+    this._recvPackets.push(dataPacket.subarray(12));
+
     if (this._recvPacketTotal === this._recvPacketId) {
-      this._completeReceive();
-    } else {
-      this._recvPacketId += 1;
+      try {
+        const merged = mergeUint8Arrays(...this._recvPackets);
+        this._recvPackets.length = 0;
+        this._dispatchMessage({ messageId, type: this._recvType, data: merged });
+      } finally {
+        this._recvState = "ready";
+        this._recvPacketId = 0;
+        this._recvType = "";
+        this._recvMessageId = -1;
+      }
+      return;
     }
+
+    this._recvPacketId += 1;
   }
 
-  private _failReceive(reason: string): void {
-    if (this._closed) return;
-    const error = new Error(reason);
-    this._setCloseState({ kind: ProtocolCloseKind.ERROR, reason });
-    this._shutdown();
-    if (!this._done.completed) this._done.complete(error);
-    this.channel.dispose();
-    this._receiveErrorHandler?.(error);
-  }
-
-  private _resetReceive(): void {
-    if (this._assemblyTimer != null) clearTimeout(this._assemblyTimer);
-    this._assemblyTimer = null;
-    if (this._recvReserved) {
-      this._pendingReceiveBytes -= this._recvBytes;
-      this._pendingReceiveMessages -= 1;
-    }
-    this._recvReserved = false;
-    this._recvBytes = 0;
-    this._recvPayloadBytes = 0;
-    this._recvPackets = [];
-    this._recvState = "ready";
-    this._recvPacketId = 0;
-    this._recvPacketTotal = 0;
-    this._recvType = "";
-    this._recvMessageId = -1;
-  }
-
-  private _completeReceive(): void {
-    const data = new Uint8Array(this._recvPayloadBytes);
-    let offset = 0;
-    for (const fragment of this._recvPackets) {
-      data.set(fragment, offset);
-      offset += fragment.byteLength;
-    }
-    const messageId = this._recvMessageId;
-    const type = this._recvType;
-    const reservedBytes = this._recvBytes;
-    // Preserve concurrent dispatch, retaining its budget through completion.
-    this._recvReserved = false;
-    this._resetReceive();
+  private _dispatchMessage({
+    messageId,
+    type,
+    data,
+  }: {
+    messageId: number;
+    type: string;
+    data: Uint8Array;
+  }): void {
     void this.handleMessage(messageId, type, data).catch((error: unknown) => {
       console.error("unhandled protocol message handler error", error);
-    }).finally(() => {
-      this._pendingReceiveBytes -= reservedBytes;
-      this._pendingReceiveMessages -= 1;
     });
   }
-
 }
 
 export class WebSocketClientProtocol extends Protocol<WebSocketProtocolChannel> {
