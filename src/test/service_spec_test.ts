@@ -1,6 +1,6 @@
 import { expect } from "chai";
 
-import { Meshagent, RouteSpec, ServiceSpec, ServiceTemplateSpec } from "../index.js";
+import { Meshagent, RoomToolkitError, RouteSpec, ServiceSpec, ServiceTemplateSpec } from "../index.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
     return {
@@ -13,7 +13,52 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("service_spec_test", () => {
-    it("publishes public agent content and rejects IAP/service paths before HTTP", async () => {
+    it("deploys a Python toolkit and calls it with a room token over HTTP", async () => {
+        const requests: { url: string; init: RequestInit | undefined }[] = [];
+        const client = new Meshagent({
+            baseUrl: "http://example.test",
+            token: "account-token",
+            fetch: async (url, init) => {
+                requests.push({ url: String(url), init });
+                if (String(url).endsWith("/services")) return jsonResponse({ id: "service-1" });
+                if (String(url).endsWith("/toolkits")) {
+                    return jsonResponse({ toolkits: [{ name: "helpers", description: "", tools: [tool] }] });
+                }
+                if (String(url).endsWith("/deny")) {
+                    return jsonResponse({ error: { code: "permission_denied", message: "Permission denied" } }, 403);
+                }
+                return jsonResponse(["result", null]);
+            },
+        });
+        const tool = { name: "echo", description: "Echo", input_schema: { type: "object" } };
+        const manifest: ServiceSpec = {
+            version: "v1",
+            kind: "Service",
+            metadata: { name: "helpers" },
+            toolkit: { tools: [{ ...tool, type: "python", source: "async def echo(args):\n    return args" }] },
+        };
+        expect(await client.createRoomService("project", "room", manifest)).to.equal("service-1");
+        expect(JSON.parse(String(requests[0].init?.body))).to.deep.equal({ ...manifest, enabled: true });
+        const listed = await client.listRoomToolkits("project", "room name", "participant-token");
+        expect(listed[0].tools).to.deep.equal([tool]);
+        expect(await client.invokeRoomToolkit("project", "room name", "participant-token", "helpers", "echo", { x: 1 }))
+            .to.deep.equal(["result", null]);
+        try {
+            await client.invokeRoomToolkit("project", "room name", "participant-token", "helpers", "deny", {});
+            expect.fail("Expected a permission denial");
+        } catch (error) {
+            expect(error).to.be.instanceOf(RoomToolkitError);
+            expect(error).to.include({ status: 403, code: "permission_denied" });
+        }
+        expect(requests[2].url).to.equal("http://example.test/projects/project/rooms/room%20name/toolkits/helpers/tools/echo");
+        expect(JSON.parse(String(requests[2].init?.body))).to.deep.equal({ x: 1 });
+        for (const { init } of requests.slice(1)) {
+            expect(new Headers(init?.headers).get("authorization")).to.equal("Bearer participant-token");
+            expect(init?.redirect).to.equal("error");
+        }
+    });
+
+    it("publishes protected agent content and rejects service paths before HTTP", async () => {
         const requests: { method: string; body: unknown }[] = [];
         const client = new Meshagent({ baseUrl: "http://example.test", token: "test-token", fetch: async (_url, init) => {
             requests.push({ method: init?.method ?? "GET", body: JSON.parse(String(init?.body)) });
@@ -21,13 +66,13 @@ describe("service_spec_test", () => {
         } });
         const spec: RouteSpec = { version: "v1", kind: "Route", metadata: { name: "agent.example.test" },
             domain: "agent.example.test", backend: { agent: { name: "assistant" } },
-            paths: [{ path: "/docs", targetContent: { subpath: "site", index: true } }] };
+            paths: [{ path: "/docs", targetContent: { subpath: "site", index: true, iap: true } }] };
         await client.createRoute({ projectId: "project", spec });
         await client.updateRoute({ projectId: "project", domain: spec.domain, spec });
         await client.createRoute({ projectId: "project", spec: { ...spec, paths: [] } });
         expect(requests).to.have.length(3);
         expect(requests[0].body).to.deep.equal({ spec });
-        for (const paths of [[{ targetPort: 80 }], [{ targetContent: { iap: true } }]]) {
+        for (const paths of [[{ targetPort: 80 }], [{ targetContent: {}, unavailable: "error.html" }]]) {
             const invalid = { ...spec, paths } as RouteSpec;
             for (const operation of [() => client.createRoute({ projectId: "project", spec: invalid }),
                 () => client.updateRoute({ projectId: "project", domain: spec.domain, spec: invalid })]) {

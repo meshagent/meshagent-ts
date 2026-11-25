@@ -2,6 +2,7 @@ import { Schema, Table, tableFromIPC, tableToIPC } from "apache-arrow";
 import { RoomClient } from "./room-client.js";
 import { RoomServerException } from "./room-server-client.js";
 import { BinaryContent, ControlContent, EmptyContent, ErrorContent, JsonContent, type Content } from "./response.js";
+import type { RoomDataHttpBackend } from "./room-data.js";
 
 export type CreateMode = "create" | "overwrite" | "create_if_not_exists";
 export type DatasetStorageFormat = "auto" | "json" | "arrow" | "csv" | "tsv" | "parquet" | "excel";
@@ -928,6 +929,7 @@ class DatasetArrowWriteInputStream {
         return;
       }
       if (nextChunk.value.numRows === 0) {
+        this.requestNext();
         continue;
       }
       yield new BinaryContent({
@@ -1049,10 +1051,12 @@ class DatasetArrowReadInputStream {
 }
 
 export class DatasetsClient {
-  private room: DatasetRoomInvoker;
+  private readonly room: DatasetRoomInvoker | RoomDataHttpBackend;
+  private readonly backend?: RoomDataHttpBackend;
 
-  constructor({room}: {room: DatasetRoomInvoker}) {
-    this.room = room;
+  constructor(options: { room: DatasetRoomInvoker } | { backend: RoomDataHttpBackend }) {
+    this.room = "room" in options ? options.room : options.backend;
+    this.backend = "backend" in options ? options.backend : undefined;
   }
 
   private _unexpectedResponseError(operation: string): RoomServerException {
@@ -1075,12 +1079,17 @@ export class DatasetsClient {
   }
 
   private async invokeStream(operation: string, input: AsyncIterable<Content>): Promise<AsyncIterable<Content>> {
+    if (!("invokeStream" in this.room)) throw this._unexpectedResponseError(operation);
     return await this.room.invokeStream({ toolkit: "dataset", tool: operation, input });
   }
 
   private async drainWriteStream(operation: string, input: DatasetWriteInputStream | DatasetArrowWriteInputStream): Promise<void> {
-    const response = await this.invokeStream(operation, input.stream());
     try {
+      if (this.backend) {
+        await this.backend.write(operation, input);
+        return;
+      }
+      const response = await this.invokeStream(operation, input.stream());
       for await (const chunk of response) {
         if (chunk instanceof ErrorContent) {
           throw new RoomServerException(chunk.text, chunk.code);
@@ -1135,6 +1144,10 @@ export class DatasetsClient {
   }
 
   private async *streamArrow(operation: string, start: Record<string, unknown>): AsyncIterable<Table> {
+    if (this.backend && (operation === "search" || operation === "read_sql_query")) {
+      yield* this.backend.streamArrow(operation, start);
+      return;
+    }
     const input = new DatasetArrowReadInputStream(start);
     const response = await this.invokeStream(operation, input.stream());
     input.requestNext();
@@ -1712,6 +1725,12 @@ export class DatasetsClient {
     namespace?: string[];
     branch?: string;
   }): AsyncIterable<Table> {
+    if (this.backend) {
+      yield* this.backend.streamArrow("sql", {
+        query, tables: normalizeTableRefs(tables ?? []), namespace, branch,
+      }, params && tableToIPC(params, "stream"));
+      return;
+    }
     const result = await this.executeSql({ query, tables, params, namespace, branch });
     if (result.kind === "statement") {
       throw new RoomServerException(`SQL statement did not return rows; rows_affected=${result.rowsAffected}`);
@@ -1861,15 +1880,16 @@ export class DatasetsClient {
     branch?: string;
     pollIntervalSeconds?: number;
   }): AsyncIterable<DatasetWatchEvent> {
-    const input = new DatasetArrowReadInputStream({
+    const start = {
       kind: "start",
       table,
       namespace: namespace ?? null,
       branch: branch ?? null,
       poll_interval_seconds: pollIntervalSeconds,
-    });
-    const response = await this.invokeStream("watch_table", input.stream());
-    input.requestNext();
+    };
+    const input = this.backend ? undefined : new DatasetArrowReadInputStream(start);
+    const response = input ? await this.invokeStream("watch_table", input.stream()) : this.backend!.watch(start);
+    input?.requestNext();
     try {
       for await (const chunk of response) {
         if (chunk instanceof ErrorContent) {
@@ -1896,7 +1916,7 @@ export class DatasetsClient {
             endVersion: optionalDatasetInt(chunk.headers.end_version),
             watchEvent,
           };
-          input.requestNext();
+          input?.requestNext();
           continue;
         }
         if (chunk instanceof JsonContent) {
@@ -1917,13 +1937,13 @@ export class DatasetsClient {
             deletePredicate: optionalDatasetString(chunk.json.predicate),
             transaction: isRecord(rawTransaction) ? rawTransaction : undefined,
           };
-          input.requestNext();
+          input?.requestNext();
           continue;
         }
         throw this._unexpectedResponseError("watch_table");
       }
     } finally {
-      input.close();
+      input?.close();
     }
   }
 

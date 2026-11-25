@@ -2,6 +2,9 @@ import { meshagentBaseUrl } from "./helpers.js";
 import { ForbiddenException, RoomException } from "./requirement.js";
 import { ApiScope } from "./participant-token.js";
 import { FilesClient, FilesApiError, parseFilesDeploymentConfig, readFilesControlResponse } from "./files-client.js";
+import { DatasetsClient } from "./datasets-client.js";
+import { SqliteClient } from "./sqlite-client.js";
+import { RoomDataClientFactory, RoomDataHttpBackend } from "./room-data.js";
 import type { FileRole, MeshagentDeploymentConfig } from "./files-client.js";
 
 export type ProjectRole =
@@ -602,6 +605,39 @@ export interface PortSpec {
     annotations?: Record<string, string>;
 }
 
+export interface PythonToolSpec {
+    type: "python";
+    name: string;
+    description?: string;
+    input_schema: Record<string, unknown>;
+    source: string;
+    entrypoint?: string | null;
+}
+
+export interface ToolkitServiceSpec {
+    tools: PythonToolSpec[];
+    run_as?: ServiceRunAs | null;
+    connections?: Record<string, {
+        base_url: string;
+        use_proxy_secret?: string | null;
+        headers?: { name: string; value?: string | null; secret?: SecretValue | null; prefix?: string }[];
+    }>;
+    environment?: { name: string; value?: string | null; secret?: SecretValue | null }[];
+}
+
+export interface RoomToolkitDescription {
+    name: string;
+    description: string;
+    tools: { name: string; description: string; input_schema: Record<string, unknown> }[];
+}
+
+export class RoomToolkitError extends RoomException {
+    constructor(readonly status: number, readonly code: string | undefined, message: string) {
+        super(message);
+        this.name = "RoomToolkitError";
+    }
+}
+
 export interface ServiceSpec {
     version: "v1";
     kind: "Service";
@@ -612,6 +648,7 @@ export interface ServiceSpec {
     ports?: PortSpec[];
     container?: ContainerSpec | null;
     external?: ExternalServiceSpec | null;
+    toolkit?: ToolkitServiceSpec | null;
 }
 
 function applyTemplateValues(value: unknown, values: Record<string, string>): unknown {
@@ -753,9 +790,6 @@ function validateRouteSpec(spec: RouteSpec): void {
             if (path.targetContent == null || path.targetPort != null || path.stripPrefix || path.unavailable != null) {
                 throw new Error("RouteSpec agent paths require targetContent without service options");
             }
-            if (path.targetContent.iap) {
-                throw new Error("RouteSpec agent content routes do not support IAP");
-            }
         }
     }
 }
@@ -798,6 +832,9 @@ function pruneUndefinedValues(value: unknown): unknown {
 }
 
 function validateServiceSpec(service: ServiceSpec): void {
+    if (service.toolkit != null && (service.container != null || service.external != null)) {
+        throw new Error("toolkit services cannot also specify container or external");
+    }
     const container = service.container;
     if (container == null) {
         return;
@@ -1015,6 +1052,7 @@ interface RequestOptions {
     action: string;
     responseType?: "json" | "text" | "arrayBuffer" | "void";
     returnUndefinedOnNotFound?: boolean;
+    participantToken?: string;
 }
 
 function toFetchBody(body: RequestBody): string | ArrayBuffer | undefined {
@@ -1050,6 +1088,8 @@ export class Meshagent {
     private readonly tokenProvider?: () => string | undefined | Promise<string | undefined>;
     private readonly fetcher: typeof fetch;
     readonly files: FilesClient;
+    readonly datasets: RoomDataClientFactory<DatasetsClient>;
+    readonly sqlite: RoomDataClientFactory<SqliteClient>;
 
     constructor({ baseUrl, token, tokenProvider, fetch: transport }: { baseUrl?: string; token?: string; tokenProvider?: () => string | undefined | Promise<string | undefined>; fetch?: typeof fetch } = {}) {
         const resolvedBaseUrl = meshagentBaseUrl(baseUrl).replace(/\/+$/, "");
@@ -1059,11 +1099,19 @@ export class Meshagent {
         this.tokenProvider = tokenProvider;
         this.fetcher = transport ?? ((url, init) => globalThis.fetch(url, init));
         this.files = new FilesClient({ getConfig: options => this.getConfig(options), send: (url, init) => this.authenticatedFetch(url, init) });
+        const send = (url: string, init: RequestInit, participantToken?: string) =>
+            this.authenticatedFetch(url, init, participantToken);
+        this.datasets = new RoomDataClientFactory(scope => new DatasetsClient({
+            backend: new RoomDataHttpBackend(this.baseUrl, "datasets", scope, send),
+        }));
+        this.sqlite = new RoomDataClientFactory(scope => new SqliteClient({
+            backend: new RoomDataHttpBackend(this.baseUrl, "sqlite", scope, send),
+        }));
     }
 
-    private async authenticatedFetch(url: string, init: RequestInit): Promise<Response> {
+    private async authenticatedFetch(url: string, init: RequestInit, participantToken?: string): Promise<Response> {
         const headers: Record<string, string> = init.headers instanceof Headers ? Object.fromEntries(init.headers.entries()) : Array.isArray(init.headers) ? Object.fromEntries(init.headers) : { ...init.headers };
-        const token = this.tokenProvider ? await this.tokenProvider() : this.token;
+        const token = participantToken ?? (this.tokenProvider ? await this.tokenProvider() : this.token);
         if (token) {
             for (const key of Object.keys(headers)) { if (key.toLowerCase() === "authorization") delete headers[key]; }
             headers.Authorization = `Bearer ${token}`;
@@ -1091,7 +1139,7 @@ export class Meshagent {
     }
 
     private async request<T = unknown>(path: string, options: RequestOptions): Promise<T> {
-        const { method = "GET", query, json, body, headers, action, responseType = "json", returnUndefinedOnNotFound = false } = options;
+        const { method = "GET", query, json, body, headers, action, responseType = "json", returnUndefinedOnNotFound = false, participantToken } = options;
         const url = this.buildUrl(path, query);
 
         const finalHeaders: Record<string, string> = {};
@@ -1118,7 +1166,8 @@ export class Meshagent {
             method,
             headers: finalHeaders,
             body: toFetchBody(requestBody),
-        });
+            ...(participantToken === undefined ? {} : { redirect: "error" }),
+        }, participantToken);
 
         if (response.status === 404 && returnUndefinedOnNotFound) {
             return undefined as T;
@@ -1130,6 +1179,11 @@ export class Meshagent {
                 message = await response.text();
             } catch {
                 message = "<unable to read body>";
+            }
+            if (participantToken !== undefined) {
+                let error: { code?: string; message?: string } | undefined;
+                try { error = JSON.parse(message)?.error; } catch { /* The gateway may return plain text. */ }
+                throw new RoomToolkitError(response.status, error?.code, error?.message ?? `Failed to ${action} (HTTP ${response.status})`);
             }
             if (response.status === 403) {
                 throw new ForbiddenException(`Failed to ${action}. Status code: ${response.status}, body: ${message}`);
@@ -3026,6 +3080,23 @@ export class Meshagent {
             throw new RoomException("Invalid create service response payload");
         }
         return data.id;
+    }
+
+    async listRoomToolkits(projectId: string, roomName: string, participantToken: string): Promise<RoomToolkitDescription[]> {
+        const route = `/projects/${encodeURIComponent(projectId)}/rooms/${encodeURIComponent(roomName)}/toolkits`;
+        const result = await this.request<{ toolkits: RoomToolkitDescription[] }>(route, {
+            action: "list room toolkits",
+            participantToken,
+        });
+        return result.toolkits;
+    }
+
+    async invokeRoomToolkit(
+        projectId: string, roomName: string, participantToken: string,
+        toolkit: string, tool: string, args: Record<string, unknown>,
+    ): Promise<unknown> {
+        const route = `/projects/${encodeURIComponent(projectId)}/rooms/${encodeURIComponent(roomName)}/toolkits/${encodeURIComponent(toolkit)}/tools/${encodeURIComponent(tool)}`;
+        return this.request(route, { method: "POST", json: args, action: "invoke room toolkit", participantToken });
     }
 
     async createRoomService(projectId: string, roomName: string, service: ServiceSpec): Promise<string> {

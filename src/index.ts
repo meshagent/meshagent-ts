@@ -27,6 +27,7 @@ export * from './runtime.js';
 export * from './schema.js';
 export * from './storage-client.js';
 export * from './files-client.js';
+export { RoomDataClientFactory, RoomDataHttpBackend, type RoomDataScope } from './room-data.js';
 export * from './services-client.js';
 export * from './sqlite-client.js';
 export * from './stream-controller.js';
