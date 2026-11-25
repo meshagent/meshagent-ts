@@ -48,6 +48,7 @@
 - Stability
 
 ## [Unreleased]
+- Files uploads now accept an optional `ifMatch` ETag for conditional replacement; use `stat()` to read the current ETag.
 - Added `RoomClient.withAnonymous` with persistent anonymous sessions and fresh credentials on reconnect. Existing WebSocket clients now accept token providers.
 - WebSocket download URL creation now requires both read and explicit presign permission. Legacy storage grants do not delegate public URLs; use authenticated downloads or an explicit file policy. OAuth participant tokens retain file-action scopes and IAM path exclusions.
 - Participant storage grants now carry typed file policies, with separate actions, excluded subtrees, ordered read-only rules, and path-component matching. Policies survive signed-token round trips.

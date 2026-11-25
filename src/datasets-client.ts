@@ -437,26 +437,50 @@ function encodeRecordValue(value: unknown): unknown {
   return value;
 }
 
+function datasetSqlString(value: string): string {
+  // Lance SQL does not interpret JSON's backslash escapes inside strings.
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+function datasetSqlEncodedLiteral(value: unknown): string {
+  if (typeof value === "string") {
+    return datasetSqlString(value);
+  }
+  if (value === null || typeof value === "boolean" || typeof value === "number") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(datasetSqlEncodedLiteral).join(", ")}]`;
+  }
+  throw new RoomServerException("unsupported dataset filter value");
+}
+
 function datasetSqlLiteral(value: unknown): string {
   if (value instanceof DatasetUuid) {
     return `X'${normalizeUuidHex(value.toString())}'`;
   }
   if (value instanceof DatasetDate) {
-    return JSON.stringify(value.toString());
+    return datasetSqlString(value.toString());
   }
   if (value instanceof Date) {
-    return JSON.stringify(value.toISOString().replace("+00:00", "Z"));
+    return datasetSqlString(value.toISOString().replace("+00:00", "Z"));
   }
   if (value instanceof DatasetJson) {
-    return JSON.stringify(JSON.stringify(value.toJson()));
+    return datasetSqlString(JSON.stringify(value.toJson()));
   }
   if (value instanceof DatasetStruct) {
     const fields = Object.entries(value.fields).map(([key, fieldValue]) => (
-      `${JSON.stringify(key)}, ${datasetSqlLiteral(fieldValue)}`
+      `${datasetSqlString(key)}, ${datasetSqlLiteral(fieldValue)}`
     ));
     return `named_struct(${fields.join(", ")})`;
   }
-  return JSON.stringify(encodeRecordValue(value));
+  // Preserve JSON normalization (including custom encoders and toJSON), then
+  // render only representations accepted as SQL values by the native parser.
+  const encoded = JSON.stringify(encodeRecordValue(value));
+  if (encoded === undefined) {
+    throw new RoomServerException("unsupported dataset filter value");
+  }
+  return datasetSqlEncodedLiteral(JSON.parse(encoded));
 }
 
 function decodeRecordValue(value: unknown): DatasetValue {
