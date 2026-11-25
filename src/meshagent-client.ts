@@ -1,3 +1,4 @@
+import { MailboxesClient, type MailSendRequest, type MailSubmission } from "./mailboxes-client.js";
 import { meshagentBaseUrl } from "./helpers.js";
 import { ForbiddenException, RoomException } from "./requirement.js";
 import { ApiScope } from "./participant-token.js";
@@ -63,9 +64,9 @@ export type RoomRole = "site_user" | "guest" | ResourceRole;
 export type ProjectSettingsDocumentName = "openai" | "anthropic" | "otel" | "admission" | "room" | "room_roles" | "router";
 export type FeedRole = "reader" | "subscriber" | "publisher" | "manager";
 export type SecretRole = "use_proxy";
-export type AccessRole = ProjectRole | RoomRole | FeedRole | SecretRole | FileRole | "list";
+export type AccessRole = ProjectRole | RoomRole | FeedRole | SecretRole | FileRole | "list" | "owner" | "sender";
 export type AccessSubjectType = "user" | "group" | "agent" | "service_account" | "userset";
-export type AccessResourceType = "project" | "room" | "agent" | "group" | "repository" | "feed" | "secret";
+export type AccessResourceType = "project" | "room" | "agent" | "group" | "repository" | "feed" | "secret" | "mailbox";
 
 export interface AccessSubject {
     type: AccessSubjectType;
@@ -935,6 +936,7 @@ function serializeCreateServiceSpec(service: ServiceSpec): Record<string, unknow
 }
 
 export interface Mailbox {
+    id?: string;
     address: string;
     room: string;
     roomId?: string;
@@ -1088,6 +1090,7 @@ export class Meshagent {
     private readonly tokenProvider?: () => string | undefined | Promise<string | undefined>;
     private readonly fetcher: typeof fetch;
     readonly files: FilesClient;
+    readonly mailboxes: MailboxesClient;
     readonly datasets: RoomDataClientFactory<DatasetsClient>;
     readonly sqlite: RoomDataClientFactory<SqliteClient>;
 
@@ -1098,6 +1101,7 @@ export class Meshagent {
         this.token = token ?? envToken ?? undefined;
         this.tokenProvider = tokenProvider;
         this.fetcher = transport ?? ((url, init) => globalThis.fetch(url, init));
+        this.mailboxes = new MailboxesClient((projectId, address, request) => this.sendFromMailbox({ projectId, address, request }));
         this.files = new FilesClient({ getConfig: options => this.getConfig(options), send: (url, init) => this.authenticatedFetch(url, init) });
         const send = (url: string, init: RequestInit, participantToken?: string) =>
             this.authenticatedFetch(url, init, participantToken);
@@ -2634,8 +2638,8 @@ export class Meshagent {
 
     // Mailboxes ---------------------------------------------------------------
 
-    async createMailbox(params: { projectId: string; address: string; room: string; queue: string, isPublic: boolean }): Promise<void> {
-        const { projectId, address, room, queue, isPublic } = params;
+    async createMailbox(params: { projectId: string; address: string; room?: string | null; queue?: string | null; isPublic?: boolean }): Promise<void> {
+        const { projectId, address, room = null, queue = null, isPublic = false } = params;
         await this.request(`/accounts/projects/${projectId}/mailboxes`, {
             method: "POST",
             json: { address, room, queue, "public":isPublic },
@@ -2644,8 +2648,8 @@ export class Meshagent {
         });
     }
 
-    async updateMailbox(params: { projectId: string; address: string; room: string; queue: string, isPublic: boolean }): Promise<void> {
-        const { projectId, address, room, queue, isPublic } = params;
+    async updateMailbox(params: { projectId: string; address: string; room?: string | null; queue?: string | null; isPublic?: boolean }): Promise<void> {
+        const { projectId, address, room = null, queue = null, isPublic = false } = params;
         await this.request(`/accounts/projects/${projectId}/mailboxes/${address}`, {
             method: "PUT",
             json: { room, queue, "public" : isPublic },
@@ -2654,18 +2658,26 @@ export class Meshagent {
         });
     }
 
+    async sendFromMailbox({ projectId, address, request }: { projectId: string; address: string; request: MailSendRequest }): Promise<MailSubmission> {
+        return this.request<MailSubmission>(`/accounts/projects/${encodeURIComponent(projectId)}/mailboxes/${encodeURIComponent(address)}/send`, {
+            method: "POST",
+            json: { ...request },
+            action: "send email",
+        });
+    }
+
     private parseMailbox(item: unknown): Mailbox {
         if (!item || typeof item !== "object") {
             throw new RoomException("Invalid mailbox payload");
         }
-        const { address, room, room_id, queue } = item as any;
+        const { id, address, room, room_id, queue } = item as any;
         if (typeof address !== "string" || typeof room !== "string" || typeof queue !== "string") {
             throw new RoomException("Invalid mailbox payload: missing fields");
         }
-        if (room_id !== undefined && typeof room_id !== "string") {
+        if (room_id != null && typeof room_id !== "string") {
             throw new RoomException("Invalid mailbox payload: invalid room_id");
         }
-        return { address, room, roomId: room_id, queue };
+        return { id: typeof id === "string" ? id : undefined, address, room, roomId: room_id ?? undefined, queue };
     }
 
     async listMailboxesPage(projectId: string, options: { pageSize?: number; continuationToken?: string; filter?: string } = {}): Promise<MailboxesPage> {

@@ -9,6 +9,7 @@ export * from './datasets-client.js';
 export * from './developer-client.js';
 export * from './document.js';
 export * from './meshagent-client.js';
+export * from './mailboxes-client.js';
 export * from './messaging-client.js';
 export * from './memory-client.js';
 export * from './mounts-client.js';
