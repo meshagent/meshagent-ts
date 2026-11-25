@@ -3,6 +3,7 @@ import { RoomClient } from "./room-client.js";
 import { RoomServerException } from "./room-server-client.js";
 import { BinaryContent, ControlContent, EmptyContent, ErrorContent, JsonContent, type Content } from "./response.js";
 import { DatasetRecord, DatasetValue, DatasetValueEncoder } from "./datasets-client.js";
+import type { RoomDataHttpBackend } from "./room-data.js";
 
 export type SqliteReplicationMode = "synchronous" | "asynchronous";
 export interface SqliteReplicationSettings {
@@ -216,6 +217,7 @@ class SqliteArrowWriteInputStream {
         return;
       }
       if (nextChunk.value.numRows === 0) {
+        this.requestNext();
         continue;
       }
       yield new BinaryContent({
@@ -440,10 +442,12 @@ export class SqliteDatabaseClient {
 }
 
 export class SqliteClient {
-  private readonly room: SqliteRoomInvoker;
+  private readonly room: SqliteRoomInvoker | RoomDataHttpBackend;
+  private readonly backend?: RoomDataHttpBackend;
 
-  public constructor({ room }: { room: SqliteRoomInvoker }) {
-    this.room = room;
+  public constructor(options: { room: SqliteRoomInvoker } | { backend: RoomDataHttpBackend }) {
+    this.room = "room" in options ? options.room : options.backend;
+    this.backend = "backend" in options ? options.backend : undefined;
   }
 
   private unexpectedResponseError(operation: string): RoomServerException {
@@ -463,12 +467,17 @@ export class SqliteClient {
   }
 
   private async invokeStream(operation: string, input: AsyncIterable<Content>): Promise<AsyncIterable<Content>> {
+    if (!("invokeStream" in this.room)) throw this.unexpectedResponseError(operation);
     return await this.room.invokeStream({ toolkit: "sqlite", tool: operation, input });
   }
 
   private async drainWriteStream(operation: string, input: SqliteArrowWriteInputStream): Promise<void> {
-    const response = await this.invokeStream(operation, input.stream());
     try {
+      if (this.backend) {
+        await this.backend.write(operation, input);
+        return;
+      }
+      const response = await this.invokeStream(operation, input.stream());
       for await (const chunk of response) {
         if (chunk instanceof ErrorContent) {
           throw new RoomServerException(chunk.text, chunk.code);
@@ -490,6 +499,10 @@ export class SqliteClient {
   }
 
   private async *streamArrow(operation: string, start: Record<string, unknown>): AsyncIterable<Table> {
+    if (this.backend && (operation === "search" || operation === "read_sql_query")) {
+      yield* this.backend.streamArrow(operation, start);
+      return;
+    }
     const input = new SqliteArrowReadInputStream(start);
     const response = await this.invokeStream(operation, input.stream());
     input.requestNext();
@@ -1011,6 +1024,10 @@ export class SqliteClient {
     params?: unknown;
     namespace?: string[];
   }): AsyncIterable<Table> {
+    if (this.backend) {
+      yield* this.backend.streamArrow("sql", { database, query, params, namespace });
+      return;
+    }
     const result = await this.executeSql({ database, query, params, namespace });
     if (result.kind === "statement") {
       throw new RoomServerException(`SQL statement did not return rows; rows_affected=${result.rowsAffected}`);

@@ -1,6 +1,6 @@
 import { expect } from "chai";
 
-import { Meshagent, RouteSpec, ServiceSpec, ServiceTemplateSpec } from "../index.js";
+import { Meshagent, RoomToolkitError, RouteSpec, ServiceSpec, ServiceTemplateSpec } from "../index.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
     return {
@@ -13,6 +13,51 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("service_spec_test", () => {
+    it("deploys a Python toolkit and calls it with a room token over HTTP", async () => {
+        const requests: { url: string; init: RequestInit | undefined }[] = [];
+        const client = new Meshagent({
+            baseUrl: "http://example.test",
+            token: "account-token",
+            fetch: async (url, init) => {
+                requests.push({ url: String(url), init });
+                if (String(url).endsWith("/services")) return jsonResponse({ id: "service-1" });
+                if (String(url).endsWith("/toolkits")) {
+                    return jsonResponse({ toolkits: [{ name: "helpers", description: "", tools: [tool] }] });
+                }
+                if (String(url).endsWith("/deny")) {
+                    return jsonResponse({ error: { code: "permission_denied", message: "Permission denied" } }, 403);
+                }
+                return jsonResponse(["result", null]);
+            },
+        });
+        const tool = { name: "echo", description: "Echo", input_schema: { type: "object" } };
+        const manifest: ServiceSpec = {
+            version: "v1",
+            kind: "Service",
+            metadata: { name: "helpers" },
+            toolkit: { tools: [{ ...tool, type: "python", source: "async def echo(args):\n    return args" }] },
+        };
+        expect(await client.createRoomService("project", "room", manifest)).to.equal("service-1");
+        expect(JSON.parse(String(requests[0].init?.body))).to.deep.equal({ ...manifest, enabled: true });
+        const listed = await client.listRoomToolkits("project", "room name", "participant-token");
+        expect(listed[0].tools).to.deep.equal([tool]);
+        expect(await client.invokeRoomToolkit("project", "room name", "participant-token", "helpers", "echo", { x: 1 }))
+            .to.deep.equal(["result", null]);
+        try {
+            await client.invokeRoomToolkit("project", "room name", "participant-token", "helpers", "deny", {});
+            expect.fail("Expected a permission denial");
+        } catch (error) {
+            expect(error).to.be.instanceOf(RoomToolkitError);
+            expect(error).to.include({ status: 403, code: "permission_denied" });
+        }
+        expect(requests[2].url).to.equal("http://example.test/projects/project/rooms/room%20name/toolkits/helpers/tools/echo");
+        expect(JSON.parse(String(requests[2].init?.body))).to.deep.equal({ x: 1 });
+        for (const { init } of requests.slice(1)) {
+            expect(new Headers(init?.headers).get("authorization")).to.equal("Bearer participant-token");
+            expect(init?.redirect).to.equal("error");
+        }
+    });
+
     it("publishes protected agent content and rejects service paths before HTTP", async () => {
         const requests: { method: string; body: unknown }[] = [];
         const client = new Meshagent({ baseUrl: "http://example.test", token: "test-token", fetch: async (_url, init) => {
