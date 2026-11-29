@@ -292,6 +292,10 @@ const _contentTypes: Record<string, (header: Record<string, any>, payload: Uint8
 export function unpackContent(data: Uint8Array): Content {
   const header = JSON.parse(splitMessageHeader(data));
   const payload = splitMessagePayload(data);
+  return unpackContentParts(header, payload);
+}
+
+export function unpackContentParts(header: Record<string, any>, payload: Uint8Array): Content {
   const typeKey = header["type"];
 
   if (!_contentTypes[typeKey]) {

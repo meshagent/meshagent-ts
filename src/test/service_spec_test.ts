@@ -1,6 +1,9 @@
 import { expect } from "chai";
+import { once } from "node:events";
+import { WebSocketServer } from "ws";
 
 import { Meshagent, RoomToolkitError, RouteSpec, ServiceSpec, ServiceTemplateSpec } from "../index.js";
+import { BinaryContent, JsonContent, TextContent, unpackContent } from "../response.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
     return {
@@ -13,6 +16,42 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("service_spec_test", () => {
+    it("exchanges binary content over the toolkit WebSocket before input closes", async () => {
+        const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+        await once(server, "listening");
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("Expected TCP address");
+        const offered = new Promise<string | undefined>((resolve) => server.once("connection", (socket, request) => {
+            resolve(request.headers["sec-websocket-protocol"]);
+            socket.on("message", (data) => {
+                if (!Buffer.isBuffer(data)) { socket.terminate(); return; }
+                socket.send(unpackContent(data).pack());
+            });
+        }));
+        try {
+            const client = new Meshagent({ baseUrl: `http://127.0.0.1:${address.port}`, token: "account-token" });
+            const binary = new BinaryContent({ data: new Uint8Array([0, 255]), headers: { part: 1 } });
+            let acknowledge!: () => void;
+            const firstDelivered = new Promise<void>(resolve => { acknowledge = resolve; });
+            async function* input() {
+                yield binary;
+                await firstDelivered;
+                yield new TextContent({ text: "last" });
+            }
+            const response = await client.invokeRoomToolkit("project", "room", "room-token", "helpers", "echo", input());
+            if (!(Symbol.asyncIterator in response)) throw new Error("Expected a stream");
+            const chunks = [];
+            for await (const chunk of response) {
+                chunks.push(chunk);
+                acknowledge();
+            }
+            expect(await offered).to.contain("meshagent-room.room-token");
+            expect(chunks).to.deep.equal([binary, new TextContent({ text: "last" })]);
+        } finally {
+            for (const socket of server.clients) socket.terminate();
+            await new Promise<void>(resolve => server.close(() => resolve()));
+        }
+    });
     it("deploys a Python toolkit and calls it with a room token over HTTP", async () => {
         const requests: { url: string; init: RequestInit | undefined }[] = [];
         const client = new Meshagent({
@@ -27,7 +66,11 @@ describe("service_spec_test", () => {
                 if (String(url).endsWith("/deny")) {
                     return jsonResponse({ error: { code: "permission_denied", message: "Permission denied" } }, 403);
                 }
-                return jsonResponse(["result", null]);
+                return new Response(
+                    'event: result\ndata: {"content":{"type":"text","text":"result"}}\n\n'
+                    + 'event: close\ndata: {"content":{"type":"control","method":"close"}}\n\n',
+                    { headers: { "Content-Type": "text/event-stream" } },
+                );
             },
         });
         const tool = { name: "echo", description: "Echo", input_schema: { type: "object" } };
@@ -42,7 +85,7 @@ describe("service_spec_test", () => {
         const listed = await client.listRoomToolkits("project", "room name", "participant-token");
         expect(listed[0].tools).to.deep.equal([tool]);
         expect(await client.invokeRoomToolkit("project", "room name", "participant-token", "helpers", "echo", { x: 1 }))
-            .to.deep.equal(["result", null]);
+            .to.deep.equal(new TextContent({ text: "result" }));
         try {
             await client.invokeRoomToolkit("project", "room name", "participant-token", "helpers", "deny", {});
             expect.fail("Expected a permission denial");
@@ -51,7 +94,8 @@ describe("service_spec_test", () => {
             expect(error).to.include({ status: 403, code: "permission_denied" });
         }
         expect(requests[2].url).to.equal("http://example.test/projects/project/rooms/room%20name/toolkits/helpers/tools/echo");
-        expect(JSON.parse(String(requests[2].init?.body))).to.deep.equal({ x: 1 });
+        expect(unpackContent(new Uint8Array(requests[2].init?.body as ArrayBuffer)))
+            .to.deep.equal(new JsonContent({ json: { x: 1 } }));
         for (const { init } of requests.slice(1)) {
             expect(new Headers(init?.headers).get("authorization")).to.equal("Bearer participant-token");
             expect(init?.redirect).to.equal("error");

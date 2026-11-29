@@ -1,0 +1,150 @@
+import WebSocket from "isomorphic-ws";
+import { ControlContent, type Content, unpackContentParts } from "./response.js";
+import { unpackMessage } from "./utils.js";
+
+export const toolkitContentType = "application/vnd.meshagent.tool-content";
+const maxEventSize = 4 * 1024 * 1024;
+type Frame = [Record<string, any>, Uint8Array];
+type ToolError = (status: number, code: string | undefined, message: string) => Error;
+
+export async function* toolkitSse(body: ReadableStream<Uint8Array>): AsyncGenerator<Frame> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) return;
+            buffer += decoder.decode(value, { stream: true });
+            let boundary: number;
+            while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+                if (boundary > maxEventSize) throw new Error("Toolkit SSE event is too large");
+                const event = buffer.slice(0, boundary);
+                buffer = buffer.slice(boundary + 2);
+                const data = event.split("\n").filter(line => line.startsWith("data:"))
+                    .map(line => line.slice(5).trimStart()).join("\n");
+                if (data) {
+                    const value = JSON.parse(data);
+                    const payload = Uint8Array.from(atob(value.data ?? ""), char => char.charCodeAt(0));
+                    yield [value.content, payload];
+                }
+            }
+            if (buffer.length > maxEventSize) throw new Error("Toolkit SSE event is too large");
+        }
+    } finally {
+        await reader.cancel();
+        reader.releaseLock();
+    }
+}
+
+export function isToolkitInputStream(input: Content | AsyncIterable<Content>): input is AsyncIterable<Content> {
+    return typeof (input as AsyncIterable<Content>)[Symbol.asyncIterator] === "function";
+}
+
+export async function* toolkitWebsocket(
+    url: URL, token: string, input: Content | AsyncIterable<Content>,
+): AsyncGenerator<Frame> {
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(url.toString(), ["meshagent.toolkit.v1", `meshagent-room.${token}`]);
+    socket.binaryType = "arraybuffer";
+    let producer: AsyncIterator<Content> | undefined;
+    const frames = new ReadableStream<Uint8Array>({
+        start(controller) {
+            socket.addEventListener("message", event => {
+                if (!(event.data instanceof ArrayBuffer) || (controller.desiredSize ?? 0) < 1) {
+                    controller.error(new Error("Invalid or excessive toolkit WebSocket data"));
+                    socket.close();
+                    return;
+                }
+                controller.enqueue(new Uint8Array(event.data));
+            });
+            socket.addEventListener("close", () => {
+                try { controller.close(); } catch { /* Reader already closed. */ }
+            });
+            socket.addEventListener("error", () => controller.error(new Error("Toolkit WebSocket failed")));
+            socket.addEventListener("open", async () => {
+                try {
+                    if (isToolkitInputStream(input)) {
+                        socket.send(new ControlContent({ method: "open" }).pack());
+                        producer = input[Symbol.asyncIterator]();
+                        while (socket.readyState === WebSocket.OPEN) {
+                            const item = await producer.next();
+                            if (socket.readyState !== WebSocket.OPEN) break;
+                            if (item.done) {
+                                socket.send(new ControlContent({ method: "close" }).pack());
+                                break;
+                            }
+                            while (socket.bufferedAmount > 1024 * 1024 && socket.readyState === WebSocket.OPEN) {
+                                await new Promise(resolve => setTimeout(resolve, 5));
+                            }
+                            if (socket.readyState === WebSocket.OPEN) socket.send(item.value.pack());
+                        }
+                    } else {
+                        socket.send(input.pack());
+                    }
+                } catch (error) {
+                    controller.error(error);
+                    socket.close();
+                }
+            });
+        },
+    }, { highWaterMark: 1024 * 1024 * 4, size: frame => Math.max(frame.byteLength, 1) });
+    const reader = frames.getReader();
+    try {
+        while (true) {
+            const next = await reader.read();
+            if (next.done) return;
+            yield unpackMessage(next.value);
+        }
+    } finally {
+        socket.close();
+        void producer?.return?.().catch(() => {});
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+    }
+}
+
+export async function toolkitResult(frames: AsyncGenerator<Frame>, error: ToolError): Promise<Content | AsyncIterable<Content>> {
+    function close(header: Frame[0]): void {
+        if (header.type !== "control" || header.method !== "close") throw new Error("Toolkit returned an unexpected frame");
+        if (header.error) {
+            const failure = header.error;
+            throw error(failure.status ?? 502, failure.code, failure.message ?? "Toolkit invocation failed");
+        }
+        if ((header.status_code ?? 1000) !== 1000) throw new Error("Toolkit stream failed");
+    }
+    async function* stream(): AsyncGenerator<Content> {
+        try {
+            for await (const [header, payload] of frames) {
+                if (header.type === "control") {
+                    close(header);
+                    return;
+                }
+                yield unpackContentParts(header, payload);
+            }
+            throw new Error("Toolkit disconnected before closing its stream");
+        } finally {
+            await frames.return(undefined);
+        }
+    }
+    let streaming = false;
+    try {
+        const first = await frames.next();
+        if (first.done) throw new Error("Toolkit disconnected before returning a result");
+        const [header, payload] = first.value;
+        if (header.type === "control") {
+            if (header.method === "open") {
+                streaming = true;
+                return stream();
+            }
+            close(header);
+            throw new Error("Toolkit returned no result");
+        }
+        const terminal = await frames.next();
+        if (terminal.done) throw new Error("Toolkit disconnected before completing the result");
+        close(terminal.value[0]);
+        return unpackContentParts(header, payload);
+    } finally {
+        if (!streaming) await frames.return(undefined);
+    }
+}

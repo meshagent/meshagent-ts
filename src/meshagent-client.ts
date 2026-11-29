@@ -7,6 +7,8 @@ import { DatasetsClient } from "./datasets-client.js";
 import { SqliteClient } from "./sqlite-client.js";
 import { RoomDataClientFactory, RoomDataHttpBackend } from "./room-data.js";
 import type { FileRole, MeshagentDeploymentConfig } from "./files-client.js";
+import { EmptyContent, type Content, JsonContent, TextContent } from "./response.js";
+import { isToolkitInputStream, toolkitContentType, toolkitResult, toolkitSse, toolkitWebsocket } from "./toolkit-stream.js";
 
 export type ProjectRole =
     | "member"
@@ -3105,10 +3107,35 @@ export class Meshagent {
 
     async invokeRoomToolkit(
         projectId: string, roomName: string, participantToken: string,
-        toolkit: string, tool: string, args: Record<string, unknown>,
-    ): Promise<unknown> {
+        toolkit: string, tool: string,
+        input?: Content | AsyncIterable<Content> | Record<string, unknown> | string,
+        transport?: "sse" | "websocket",
+    ): Promise<Content | AsyncIterable<Content>> {
         const route = `/projects/${encodeURIComponent(projectId)}/rooms/${encodeURIComponent(roomName)}/toolkits/${encodeURIComponent(toolkit)}/tools/${encodeURIComponent(tool)}`;
-        return this.request(route, { method: "POST", json: args, action: "invoke room toolkit", participantToken });
+        const url = this.buildUrl(route);
+        let content: Content | AsyncIterable<Content>;
+        if (input == null) content = new EmptyContent();
+        else if (typeof input === "string") content = new TextContent({ text: input });
+        else if (Symbol.asyncIterator in input || typeof input.pack === "function") content = input as Content | AsyncIterable<Content>;
+        else content = new JsonContent({ json: input as Record<string, unknown> });
+        const error = (status: number, code: string | undefined, message: string) => new RoomToolkitError(status, code, message);
+        if (transport === "websocket" || (transport === undefined && isToolkitInputStream(content))) {
+            return toolkitResult(toolkitWebsocket(new URL(url), participantToken, content), error);
+        }
+        if (isToolkitInputStream(content)) throw new TypeError("Streamed input requires WebSocket");
+        const response = await this.authenticatedFetch(url, {
+            method: "POST", redirect: "error", body: toFetchBody(content.pack()),
+            headers: { "Content-Type": toolkitContentType, Accept: "text/event-stream" },
+        }, participantToken);
+        if (!response.ok) {
+            const failure = await response.json().then(value => (value as { error?: { code?: string; message?: string } } | null)?.error).catch(() => undefined);
+            throw error(response.status, failure?.code, failure?.message ?? `Toolkit invocation failed (HTTP ${response.status})`);
+        }
+        if (!response.body || !response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+            await response.body?.cancel();
+            throw new RoomException("Expected a toolkit SSE response");
+        }
+        return toolkitResult(toolkitSse(response.body), error);
     }
 
     async createRoomService(projectId: string, roomName: string, service: ServiceSpec): Promise<string> {
