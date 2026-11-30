@@ -199,6 +199,7 @@ export class WebSocketProtocolChannel implements ProtocolChannel {
   }
 
   private async _startWithToken(): Promise<void> {
+    this.jwt = null;
     this.jwt = (await this.tokenProvider!()) ?? null;
     if (!this._finished) this._connect();
   }

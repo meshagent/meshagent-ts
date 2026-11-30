@@ -1,4 +1,5 @@
 import { AnonymousAccessTokenProvider } from "./anonymous-access-token-provider.js";
+import { RoomException } from "./requirement.js";
 import { Completer } from "./completer.js";
 import { DatasetsClient } from "./datasets-client.js";
 import { SqliteClient } from "./sqlite-client.js";
@@ -148,6 +149,9 @@ function wrapRoomConnectionError(error: unknown): RoomServerException {
       statusText: error.statusText,
       errorCode: error.errorCode,
     });
+  }
+  if (error instanceof RoomException && error.statusCode != null) {
+    return new RoomConnectionStatusException({ statusCode: error.statusCode, statusText: error.message });
   }
   if (error instanceof ProtocolCloseException) {
     return new RoomServerException(

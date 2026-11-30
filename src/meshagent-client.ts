@@ -1248,7 +1248,7 @@ export class Meshagent {
             if (response.status === 403) {
                 throw new ForbiddenException(`Failed to ${action}. Status code: ${response.status}, body: ${message}`);
             }
-            throw new RoomException(`Failed to ${action}. Status code: ${response.status}, body: ${message}`);
+            throw new RoomException(`Failed to ${action}. Status code: ${response.status}, body: ${message}`, response.status);
         }
 
         switch (responseType) {
