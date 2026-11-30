@@ -42,12 +42,15 @@ export function isToolkitInputStream(input: Content | AsyncIterable<Content>): i
 }
 
 export async function* toolkitWebsocket(
-    url: URL, token: string, input: Content | AsyncIterable<Content>,
+    url: URL, token: string | undefined, input: Content | AsyncIterable<Content>, error: ToolError,
 ): AsyncGenerator<Frame> {
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(url.toString(), ["meshagent.toolkit.v1", `meshagent-room.${token}`]);
+    const protocols = ["meshagent.toolkit.v1"];
+    if (token) protocols.push(`meshagent-room.${token}`);
+    const socket = new WebSocket(url.toString(), protocols);
     socket.binaryType = "arraybuffer";
     let producer: AsyncIterator<Content> | undefined;
+    let opened = false;
     const frames = new ReadableStream<Uint8Array>({
         start(controller) {
             socket.addEventListener("message", event => {
@@ -61,8 +64,11 @@ export async function* toolkitWebsocket(
             socket.addEventListener("close", () => {
                 try { controller.close(); } catch { /* Reader already closed. */ }
             });
-            socket.addEventListener("error", () => controller.error(new Error("Toolkit WebSocket failed")));
+            socket.addEventListener("error", () => controller.error(error(
+                502, "transport_error", opened ? "Toolkit WebSocket failed" : "Toolkit WebSocket connection failed",
+            )));
             socket.addEventListener("open", async () => {
+                opened = true;
                 try {
                     if (isToolkitInputStream(input)) {
                         socket.send(new ControlContent({ method: "open" }).pack());

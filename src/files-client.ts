@@ -175,6 +175,10 @@ export class FilesClient {
         return new TargetFilesClient(this, new FilesTarget(target));
     }
 
+    forSite(kind: FilesTargetKind, url: string): TargetFilesClient {
+        return new TargetFilesClient(this, undefined, { kind, url });
+    }
+
     private async discover(): Promise<string> {
         const domain = (await this.transport.getConfig()).domains.files;
         if (!domain) throw new FilesApiError("The files API is unavailable: deployment config has no domains.files");
@@ -236,11 +240,38 @@ function uploadBody(data: FilesUpload): { body: RequestInit["body"]; streaming: 
 }
 
 export class TargetFilesClient {
-    constructor(private readonly files: FilesClient, readonly target: FilesTarget) {}
+    private identity?: Promise<FilesTarget>;
+
+    constructor(private readonly files: FilesClient, private resolvedTarget?: FilesTarget,
+        private readonly site?: { kind: FilesTargetKind; url: string }) {}
+
+    get target(): FilesTarget {
+        if (!this.resolvedTarget) throw new TypeError("Call getTarget() to resolve the site's files target");
+        return this.resolvedTarget;
+    }
+
+    async getTarget(): Promise<FilesTarget> {
+        if (this.resolvedTarget) return this.resolvedTarget;
+        if (!this.site) throw new TypeError("Files target is missing");
+        const { url, kind } = this.site;
+        this.identity ??= this.files.json(url, { method: "GET" }).then(data => {
+            if (data.kind !== kind) throw new FilesApiError("Unexpected site files target");
+            return this.resolvedTarget = new FilesTarget({ projectId: string(data.project_id), kind, name: string(data.name) });
+        }).catch(error => { this.identity = undefined; throw error; });
+        return this.identity;
+    }
+
+    private async url(path: string, query?: Record<string, string>): Promise<string> {
+        if (!this.site) return this.files.url(this.target, path, query);
+        canonicalPath(path);
+        const url = new URL(`${this.site.url}/files/${path.split("/").map(encodeURIComponent).join("/")}`);
+        for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value);
+        return url.toString();
+    }
 
     location(path: string): FileLocation { return new FileLocation({ target: this.target, path }); }
     async permissions(path = "", { signal }: { signal?: AbortSignal } = {}): Promise<FilePermissions> {
-        const data = await this.files.json(await this.files.url(this.target, path, { permissions: "" }), { method: "GET", signal });
+        const data = await this.files.json(await this.url(path, { permissions: "" }), { method: "GET", signal });
         return { actions: actions(data.actions), recursiveActions: actions(data.recursive_actions) };
     }
     async listPage({ path = "", continuationToken, limit = 1000, signal }: { path?: string; continuationToken?: string | null; limit?: number; signal?: AbortSignal } = {}): Promise<FilesPage> {
@@ -248,7 +279,7 @@ export class TargetFilesClient {
         if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new TypeError("Files listing limit must be between 1 and 1000");
         const query: Record<string, string> = { list: "", prefix: path, limit: String(limit) };
         if (continuationToken != null) query.continuation_token = continuationToken;
-        const data = await this.files.json(await this.files.url(this.target, "", query), { method: "GET", signal });
+        const data = await this.files.json(await this.url("", query), { method: "GET", signal });
         if (!Array.isArray(data.entries)) throw new FilesApiError("Invalid files listing");
         const entries = data.entries.map(value => {
             const entry = record(value);
@@ -269,7 +300,7 @@ export class TargetFilesClient {
         } while (token !== null);
     }
     async stat(path: string, { signal }: { signal?: AbortSignal } = {}): Promise<FileMetadata> {
-        const response = await this.files.send(await this.files.url(this.target, path), { method: "HEAD", signal });
+        const response = await this.files.send(await this.url(path), { method: "HEAD", signal });
         await response.body?.cancel();
         const rawSize = response.headers.get("content-length") ?? "0";
         if (!/^\d+$/.test(rawSize)) throw new FilesApiError("Invalid files content length");
@@ -280,7 +311,7 @@ export class TargetFilesClient {
         catch (error) { if (error instanceof FilesApiError && error.status === 404) return false; throw error; }
     }
     async *downloadStream(path: string, { signal }: { signal?: AbortSignal } = {}): AsyncGenerator<Uint8Array> {
-        const response = await this.files.send(await this.files.url(this.target, path), { method: "GET", signal });
+        const response = await this.files.send(await this.url(path), { method: "GET", signal });
         const reader = response.body?.getReader();
         if (!reader) return;
         let done = false;
@@ -310,11 +341,11 @@ export class TargetFilesClient {
         const input = uploadBody(data);
         const options: RequestInit & { duplex?: "half" } = { method: "PUT", headers: { "Content-Type": contentType, ...(ifMatch === undefined ? {} : { "If-Match": ifMatch }) }, body: input.body, signal };
         if (input.streaming) options.duplex = "half";
-        const response = await this.files.send(await this.files.url(this.target, path, { overwrite: String(overwrite) }), options);
+        const response = await this.files.send(await this.url(path, { overwrite: String(overwrite) }), options);
         await response.body?.cancel();
     }
     async delete(path: string, { recursive = false, signal }: { recursive?: boolean; signal?: AbortSignal } = {}): Promise<void> {
-        const response = await this.files.send(await this.files.url(this.target, path, { recursive: String(recursive) }), { method: "DELETE", signal });
+        const response = await this.files.send(await this.url(path, { recursive: String(recursive) }), { method: "DELETE", signal });
         await response.body?.cancel();
     }
     async mkdir(path: string, options: { signal?: AbortSignal } = {}): Promise<void> { await this.action(path, "mkdir", {}, options); }
@@ -325,13 +356,15 @@ export class TargetFilesClient {
         await this.action(destination, "move", { source: new FileLocation(source).toJson(), overwrite }, { signal });
     }
     private async action(path: string, action: string, body: Record<string, unknown>, { signal }: { signal?: AbortSignal }): Promise<void> {
-        const response = await this.files.send(await this.files.url(this.target, path, { action }), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
+        const response = await this.files.send(await this.url(path, { action }), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
         await response.body?.cancel();
     }
     async presign(path: string, { method = "GET", expiresIn = 3600, signal }: { method?: PresignedFileMethod; expiresIn?: number; signal?: AbortSignal } = {}): Promise<PresignedFileUrl> {
         canonicalPath(path);
         if (!["GET", "HEAD", "PUT", "DELETE"].includes(method) || !Number.isInteger(expiresIn) || expiresIn < 1 || expiresIn > 604800) throw new TypeError("Invalid presigned URL method or lifetime");
-        const data = await this.files.json(await this.files.presignUrl(), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ target: this.target.toJson(), path, method, expires_in: expiresIn }), signal });
+        const endpoint = this.site ? `${this.site.url}/files:presign` : await this.files.presignUrl();
+        const target = await this.getTarget();
+        const data = await this.files.json(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ target: target.toJson(), path, method, expires_in: expiresIn }), signal });
         const signedMethod = string(data.method);
         if (!["GET", "HEAD", "PUT", "DELETE"].includes(signedMethod)) throw new FilesApiError("Invalid presigned URL method");
         const headers = record(data.headers ?? {});

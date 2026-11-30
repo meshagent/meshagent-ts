@@ -91,8 +91,8 @@ describe("files_client_test", () => {
     it("streams encoded binary paths, isolates targets and reuses discovery/current credentials", async () => {
         let token = "first";
         const api = new Meshagent({ baseUrl: fixture.baseUrl, tokenProvider: () => token });
-        const room = api.files.forRoom({ projectId: "p +%", roomName: "same" });
-        const agent = api.files.forAgent({ projectId: "p +%", agentName: "same" });
+        const room = api.room({ projectId: "p +%", name: "same" }).files;
+        const agent = api.agent({ projectId: "p +%", name: "same" }).files;
         const path = "résumé +%/#?.bin";
         const bytes = new Uint8Array([0, 255, 128, 1]);
         await Promise.all([room.upload(path, bytes, { overwrite: false, contentType: "image/png" }), agent.upload("binary", bytes)]);
@@ -114,7 +114,7 @@ describe("files_client_test", () => {
 
     it("consumes uploads before the producer finishes and honors abort signals on downloads", async () => {
         const api = new Meshagent({ baseUrl: fixture.baseUrl, token: "secret" });
-        const files = api.files.forAgent({ projectId: "p", agentName: "a" });
+        const files = api.agent({ projectId: "p", name: "a" }).files;
         let release!: () => void;
         const wait = new Promise<void>(resolve => { release = resolve; });
         async function* bytes(): AsyncGenerator<Uint8Array> { yield new Uint8Array([0, 255]); await wait; yield new Uint8Array([128]); }
@@ -131,7 +131,7 @@ describe("files_client_test", () => {
     });
 
     it("sends If-Match and rejects a stale workbook replacement", async () => {
-        const files = new Meshagent({ baseUrl: fixture.baseUrl, token: "secret" }).files.forRoom({ projectId: "p", roomName: "r" });
+        const files = new Meshagent({ baseUrl: fixture.baseUrl, token: "secret" }).room({ projectId: "p", name: "r" }).files;
         await files.upload("workbook", new Uint8Array([1]), { overwrite: false });
         const etag = (await files.stat("workbook")).etag;
         assert.equal(etag, '"v1"');
@@ -144,8 +144,8 @@ describe("files_client_test", () => {
 
     it("paginates opaque cursors, detects cycles and keeps cross-target operation payloads typed", async () => {
         const api = new Meshagent({ baseUrl: fixture.baseUrl, token: "secret" });
-        const room = api.files.forRoom({ projectId: "source-project", roomName: "source" });
-        const agent = api.files.forAgent({ projectId: "destination-project", agentName: "dest" });
+        const room = api.room({ projectId: "source-project", name: "source" }).files;
+        const agent = api.agent({ projectId: "destination-project", name: "dest" }).files;
         const entries = [];
         for await (const entry of agent.list("folder +%")) entries.push(entry);
         assert.deepEqual(entries.map(entry => entry.name), ["one.txt", "two.txt"]);
@@ -171,7 +171,7 @@ describe("files_client_test", () => {
     });
 
     it("only 404 means absent and redirects cannot forward credentials", async () => {
-        const files = new Meshagent({ baseUrl: fixture.baseUrl, token: "secret" }).files.forRoom({ projectId: "p", roomName: "r" });
+        const files = new Meshagent({ baseUrl: fixture.baseUrl, token: "secret" }).room({ projectId: "p", name: "r" }).files;
         assert.equal(await files.exists("missing"), false);
         for (const [path, status] of [["denied", 403], ["unauthenticated", 401]] as const) {
             await assert.rejects(files.exists(path), error => error instanceof FilesApiError && error.status === status);
@@ -185,7 +185,7 @@ describe("files_client_test", () => {
         let discoveries = 0;
         let domain: string | undefined;
         const api = new Meshagent({ baseUrl: fixture.baseUrl, fetch: async url => { assert.equal(url, `${fixture.baseUrl}/config`); discoveries++; return Response.json({ domains: { files: domain } }); } });
-        const files = api.files.forAgent({ projectId: "p", agentName: "a" });
+        const files = api.agent({ projectId: "p", name: "a" }).files;
         for (const value of [undefined, "ftp://files.test", "https://u:p@files.test", "https://files.test?", "https://files.test#"]) {
             domain = value;
             await assert.rejects(files.stat("valid"));
@@ -209,7 +209,7 @@ describe("files_client_test", () => {
                 cancel() { cancelled = true; },
             }));
         } });
-        const files = api.files.forAgent({ projectId: "p", agentName: "a" });
+        const files = api.agent({ projectId: "p", name: "a" }).files;
         await assert.rejects(files.listPage(), /size limit/);
         assert.equal(cancelled, true);
         cancelled = false;

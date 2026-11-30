@@ -1,12 +1,13 @@
-import { MailboxesClient, type MailSendRequest, type MailSubmission } from "./mailboxes-client.js";
+import { MailboxClient, MailboxesClient, type MailSendRequest, type MailSubmission } from "./mailboxes-client.js";
+import type { RoomIapSession, ScheduledTaskSpec, StorageConnection, StorageConnectionRequest, StorageVolume, StorageVolumeCreate } from "./room-management.js";
 import { meshagentBaseUrl } from "./helpers.js";
 import { ForbiddenException, RoomException } from "./requirement.js";
 import { ApiScope } from "./participant-token.js";
 import { FilesClient, FilesApiError, parseFilesDeploymentConfig, readFilesControlResponse } from "./files-client.js";
 import { DatasetsClient } from "./datasets-client.js";
 import { SqliteClient } from "./sqlite-client.js";
-import { RoomDataClientFactory, RoomDataHttpBackend } from "./room-data.js";
-import type { FileRole, MeshagentDeploymentConfig } from "./files-client.js";
+import { RoomDataHttpBackend } from "./room-data.js";
+import type { FileRole, FilesTargetKind, MeshagentDeploymentConfig, TargetFilesClient } from "./files-client.js";
 import { EmptyContent, type Content, JsonContent, TextContent } from "./response.js";
 import { isToolkitInputStream, toolkitContentType, toolkitResult, toolkitSse, toolkitWebsocket } from "./toolkit-stream.js";
 
@@ -1086,15 +1087,15 @@ function bytesToBase64(value: Uint8Array | ArrayBuffer): string {
     return btoa(binary);
 }
 
+export type ServiceTelemetrySignal = "logs" | "traces" | "metrics";
+
 export class Meshagent {
     private readonly baseUrl: string;
     private readonly token?: string;
     private readonly tokenProvider?: () => string | undefined | Promise<string | undefined>;
     private readonly fetcher: typeof fetch;
-    readonly files: FilesClient;
+    private readonly filesClient: FilesClient;
     readonly mailboxes: MailboxesClient;
-    readonly datasets: RoomDataClientFactory<DatasetsClient>;
-    readonly sqlite: RoomDataClientFactory<SqliteClient>;
 
     constructor({ baseUrl, token, tokenProvider, fetch: transport }: { baseUrl?: string; token?: string; tokenProvider?: () => string | undefined | Promise<string | undefined>; fetch?: typeof fetch } = {}) {
         const resolvedBaseUrl = meshagentBaseUrl(baseUrl).replace(/\/+$/, "");
@@ -1103,26 +1104,79 @@ export class Meshagent {
         this.token = token ?? envToken ?? undefined;
         this.tokenProvider = tokenProvider;
         this.fetcher = transport ?? ((url, init) => globalThis.fetch(url, init));
-        this.mailboxes = new MailboxesClient((projectId, address, request) => this.sendFromMailbox({ projectId, address, request }));
-        this.files = new FilesClient({ getConfig: options => this.getConfig(options), send: (url, init) => this.authenticatedFetch(url, init) });
-        const send = (url: string, init: RequestInit, participantToken?: string) =>
-            this.authenticatedFetch(url, init, participantToken);
-        this.datasets = new RoomDataClientFactory(scope => new DatasetsClient({
-            backend: new RoomDataHttpBackend(this.baseUrl, "datasets", scope, send),
-        }));
-        this.sqlite = new RoomDataClientFactory(scope => new SqliteClient({
-            backend: new RoomDataHttpBackend(this.baseUrl, "sqlite", scope, send),
-        }));
+        this.mailboxes = new MailboxesClient(
+            (projectId, address, request) => this.sendFromMailbox({ projectId, address, request }),
+            (projectId, address) => this.mailbox({ projectId, address }),
+        );
+        this.filesClient = new FilesClient({ getConfig: options => this.getConfig(options), send: (url, init) => this.authenticatedFetch(url, init) });
+    }
+
+    room(target?: RoomRestTarget): RoomRestClient {
+        if (target) target = { ...target, projectId: restComponent(target.projectId), name: restComponent(target.name) };
+        const roomUrl = this.roomRestUrl(target?.projectId, target?.name);
+        const send = (url: string, init: RequestInit, token?: string) => target || token
+            ? this.authenticatedFetch(url, init, token)
+            : this.fetcher(url, { ...init, credentials: "same-origin" });
+        return new RoomRestClient(this, target, roomUrl, send, () => this.accessToken(), () => target
+            ? this.filesClient.forRoom({ projectId: target.projectId, roomName: target.name })
+            : this.siteFiles("room", roomUrl),
+            (method, path, options) => this.request("/accounts/projects/" + path.map(encodeURIComponent).join("/"), { method, ...options }));
+    }
+
+    agent(target?: ManagedAgentRestTarget): ManagedAgentRestClient {
+        if (target) target = { projectId: restComponent(target.projectId), name: restComponent(target.name) };
+        return new ManagedAgentRestClient(this, target, () => target
+            ? this.filesClient.forAgent({ projectId: target.projectId, agentName: target.name })
+            : this.siteFiles("agent", this.buildUrl("/.well-known/meshagent/agent")),
+            (method, segments, json) => this.request(`/accounts/projects/${segments.map(encodeURIComponent).join("/")}`, {
+                method, json, action: "manage agent", ...(method === "GET" ? {} : { responseType: "void" }),
+            }));
+    }
+
+    mailbox({ address, projectId }: { address: string; projectId: string }): MailboxClient {
+        const deliveriesPath = `/accounts/projects/${encodeURIComponent(projectId)}/mailboxes/${encodeURIComponent(address)}/deliveries`;
+        return new MailboxClient(
+            request => this.sendFromMailbox({ projectId, address, request }),
+            (path, query) => this.request(deliveriesPath + path, { query, action: "read mailbox delivery information" }),
+        );
+    }
+
+    async listServiceTelemetry({ projectId, serviceId, roomName, signal }: {
+        projectId: string; serviceId: string; roomName?: string; signal: ServiceTelemetrySignal;
+    }): Promise<Record<string, unknown>[]> {
+        const path = ["accounts", "projects", projectId, ...(roomName === undefined ? [] : ["rooms", roomName]), "services", serviceId, "telemetry", signal];
+        const result = await this.request<Record<ServiceTelemetrySignal, Record<string, unknown>[]>>(
+            "/" + path.map(encodeURIComponent).join("/"), { action: `load service ${signal}` },
+        );
+        return result[signal];
+    }
+
+    private siteFiles(kind: FilesTargetKind, url: string): TargetFilesClient {
+        return new FilesClient({
+            getConfig: options => this.getConfig(options),
+            send: (url, init) => this.fetcher(url, { ...init, credentials: "same-origin" }),
+        }).forSite(kind, url);
+    }
+
+    private roomRestUrl(projectId?: string, name?: string): string {
+        const path = projectId === undefined && name === undefined
+            ? "/.well-known/meshagent/room"
+            : `/projects/${encodeURIComponent(restComponent(projectId))}/rooms/${encodeURIComponent(restComponent(name))}`;
+        return this.buildUrl(path);
     }
 
     private async authenticatedFetch(url: string, init: RequestInit, participantToken?: string): Promise<Response> {
         const headers: Record<string, string> = init.headers instanceof Headers ? Object.fromEntries(init.headers.entries()) : Array.isArray(init.headers) ? Object.fromEntries(init.headers) : { ...init.headers };
-        const token = participantToken ?? (this.tokenProvider ? await this.tokenProvider() : this.token);
+        const token = participantToken ?? await this.accessToken();
         if (token) {
             for (const key of Object.keys(headers)) { if (key.toLowerCase() === "authorization") delete headers[key]; }
             headers.Authorization = `Bearer ${token}`;
         }
         return this.fetcher(url, { ...init, headers });
+    }
+
+    private async accessToken(): Promise<string | undefined> {
+        return this.tokenProvider ? await this.tokenProvider() : this.token;
     }
 
     async getConfig({ signal }: { signal?: AbortSignal } = {}): Promise<MeshagentDeploymentConfig> {
@@ -2682,6 +2736,15 @@ export class Meshagent {
         return { id: typeof id === "string" ? id : undefined, address, room, roomId: room_id ?? undefined, queue };
     }
 
+    async listRoomMailboxesPage(projectId: string, roomName: string, { count = 100, offset = 0, filter }: RestListOptions = {}): Promise<MailboxesPage> {
+        const data = await this.request<{ mailboxes: unknown[]; total?: number }>(
+            `/accounts/projects/${encodeURIComponent(projectId)}/rooms/${encodeURIComponent(roomName)}/mailboxes`,
+            { query: { count, offset, filter: filter?.trim() ? filter : undefined }, action: "list room mailboxes" },
+        );
+        const mailboxes = data.mailboxes.map(item => this.parseMailbox(item));
+        return { mailboxes, total: data.total ?? mailboxes.length };
+    }
+
     async listMailboxesPage(projectId: string, options: { pageSize?: number; continuationToken?: string; filter?: string } = {}): Promise<MailboxesPage> {
         const { pageSize = 100, continuationToken, filter } = options;
         const data = await this.request<{ mailboxes?: any[]; total?: number; continuation_token?: string | null }>(`/accounts/projects/${projectId}/mailboxes`, {
@@ -3096,48 +3159,6 @@ export class Meshagent {
         return data.id;
     }
 
-    async listRoomToolkits(projectId: string, roomName: string, participantToken: string): Promise<RoomToolkitDescription[]> {
-        const route = `/projects/${encodeURIComponent(projectId)}/rooms/${encodeURIComponent(roomName)}/toolkits`;
-        const result = await this.request<{ toolkits: RoomToolkitDescription[] }>(route, {
-            action: "list room toolkits",
-            participantToken,
-        });
-        return result.toolkits;
-    }
-
-    async invokeRoomToolkit(
-        projectId: string, roomName: string, participantToken: string,
-        toolkit: string, tool: string,
-        input?: Content | AsyncIterable<Content> | Record<string, unknown> | string,
-        transport?: "sse" | "websocket",
-    ): Promise<Content | AsyncIterable<Content>> {
-        const route = `/projects/${encodeURIComponent(projectId)}/rooms/${encodeURIComponent(roomName)}/toolkits/${encodeURIComponent(toolkit)}/tools/${encodeURIComponent(tool)}`;
-        const url = this.buildUrl(route);
-        let content: Content | AsyncIterable<Content>;
-        if (input == null) content = new EmptyContent();
-        else if (typeof input === "string") content = new TextContent({ text: input });
-        else if (Symbol.asyncIterator in input || typeof input.pack === "function") content = input as Content | AsyncIterable<Content>;
-        else content = new JsonContent({ json: input as Record<string, unknown> });
-        const error = (status: number, code: string | undefined, message: string) => new RoomToolkitError(status, code, message);
-        if (transport === "websocket" || (transport === undefined && isToolkitInputStream(content))) {
-            return toolkitResult(toolkitWebsocket(new URL(url), participantToken, content), error);
-        }
-        if (isToolkitInputStream(content)) throw new TypeError("Streamed input requires WebSocket");
-        const response = await this.authenticatedFetch(url, {
-            method: "POST", redirect: "error", body: toFetchBody(content.pack()),
-            headers: { "Content-Type": toolkitContentType, Accept: "text/event-stream" },
-        }, participantToken);
-        if (!response.ok) {
-            const failure = await response.json().then(value => (value as { error?: { code?: string; message?: string } } | null)?.error).catch(() => undefined);
-            throw error(response.status, failure?.code, failure?.message ?? `Toolkit invocation failed (HTTP ${response.status})`);
-        }
-        if (!response.body || !response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
-            await response.body?.cancel();
-            throw new RoomException("Expected a toolkit SSE response");
-        }
-        return toolkitResult(toolkitSse(response.body), error);
-    }
-
     async createRoomService(projectId: string, roomName: string, service: ServiceSpec): Promise<string> {
         const data = await this.request<{ id?: unknown }>(
             `/accounts/projects/${projectId}/rooms/${roomName}/services`,
@@ -3426,21 +3447,21 @@ export class Meshagent {
         });
     }
 
-    async connectRoom(projectId: string, room: string): Promise<RoomConnectionInfo> {
-        const data = await this.request(`/accounts/projects/${projectId}/rooms/${room}/connect`, {
+    async connectRoom(projectId: string, room: string, options: { email?: string; client?: string } = {}): Promise<RoomConnectionInfo> {
+        const data = await this.request(`/accounts/projects/${projectId}/rooms/${encodeURIComponent(room)}/connect`, {
             method: "POST",
-            json: {},
+            json: options,
             action: "connect room",
         });
         return this.parseRoomConnectionInfo(data);
     }
 
-    async connectAgent(projectId: string, agentName: string): Promise<AgentConnectionInfo> {
+    async connectAgent(projectId: string, agentName: string, options: { email?: string } = {}): Promise<AgentConnectionInfo> {
         const data = await this.request(
             `/accounts/projects/${projectId}/agents/${encodeURIComponent(agentName)}/connect`,
             {
                 method: "POST",
-                json: {},
+                json: options,
                 action: "connect agent",
             },
         );
@@ -3733,5 +3754,395 @@ export class Meshagent {
             action: "delete oauth client",
             responseType: "void",
         });
+    }
+}
+
+export interface RoomRestTarget {
+    name: string;
+    projectId: string;
+    participantToken?: string;
+    participantTokenProvider?: () => string | Promise<string>;
+}
+
+export interface ManagedAgentRestTarget {
+    name: string;
+    projectId: string;
+}
+
+type RestSend = (url: string, init: RequestInit, participantToken?: string) => Promise<Response>;
+type RestListOptions = { count?: number; offset?: number; filter?: string };
+type RoomUpdateOptions = { name?: string; metadata?: Record<string, unknown>; annotations?: Record<string, string> };
+
+type ToolkitInput = Content | AsyncIterable<Content> | Record<string, unknown> | string;
+type ToolkitTransport = "sse" | "websocket";
+
+function restComponent(value: string | undefined): string {
+    if (!value || value === "." || value === "..") throw new TypeError("A valid resource name is required");
+    return value;
+}
+
+function tokenExpiry(token: string): number {
+    try {
+        const payload = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+        const claims: { exp?: unknown } = JSON.parse(atob(payload));
+        if (typeof claims.exp === "number") return claims.exp * 1_000;
+    } catch { /* A credential with no readable expiration can still be sent. */ }
+    return 0;
+}
+
+export class RoomRestClient {
+    readonly datasets: DatasetsClient;
+    readonly sqlite: SqliteClient;
+    private connection?: { accountToken?: string; pending: Promise<{ token: string; expires: number }> };
+    private filesClient?: TargetFilesClient;
+
+    constructor(
+        private readonly api: Meshagent,
+        private readonly target: RoomRestTarget | undefined,
+        private readonly url: string,
+        private readonly send: RestSend,
+        private readonly accessToken: () => Promise<string | undefined>,
+        private readonly createFiles: () => TargetFilesClient,
+        private readonly manage: <T>(method: string, path: string[], options: RequestOptions) => Promise<T>,
+    ) {
+        const sendData: RestSend = async (url, init) => send(url, init, await this.configuredToken());
+        this.datasets = new DatasetsClient({ backend: new RoomDataHttpBackend(url, "datasets", sendData) });
+        this.sqlite = new SqliteClient({ backend: new RoomDataHttpBackend(url, "sqlite", sendData) });
+    }
+
+    private named(): RoomRestTarget {
+        if (!this.target) throw new TypeError("This operation requires a named room on the MeshAgent API");
+        return this.target;
+    }
+
+    private management<T>(method: string, path: string[], options: RequestOptions): Promise<T> {
+        const { projectId, name } = this.named();
+        return this.manage(method, [projectId, "rooms", name, ...path], options);
+    }
+
+    get files(): TargetFilesClient {
+        return this.filesClient ??= this.createFiles();
+    }
+
+    get(): Promise<RoomInfo> {
+        const { projectId, name } = this.named();
+        return this.api.getRoom(projectId, name);
+    }
+
+    status(): Promise<RoomStatus> {
+        const { projectId, name } = this.named();
+        return this.api.getRoomStatus(projectId, name);
+    }
+
+    connect(options?: { email?: string; client?: string }): Promise<RoomConnectionInfo> {
+        const { projectId, name } = this.named();
+        return this.api.connectRoom(projectId, name, options);
+    }
+
+    async update({ name, ...options }: RoomUpdateOptions): Promise<void> {
+        const target = this.named();
+        return this.api.updateRoom(target.projectId, (await this.get()).id, name ?? target.name, options);
+    }
+
+    async delete(): Promise<void> {
+        const { projectId } = this.named();
+        return this.api.deleteRoom(projectId, (await this.get()).id);
+    }
+
+    listEvents(options?: { limit?: number }): Promise<RoomLifecycleEvent[]> {
+        const { projectId, name } = this.named();
+        return this.api.listRoomEvents(projectId, name, options);
+    }
+
+    listSessions(options?: { limit?: number }): Promise<RoomSession[]> {
+        const { projectId, name } = this.named();
+        return this.api.listRecentRoomSessions(projectId, name, options);
+    }
+
+    listRoutes(options?: RestListOptions): Promise<Route[]> {
+        const { projectId, name } = this.named();
+        return this.api.listRoomRoutes({ projectId, roomName: name, ...options });
+    }
+
+    listRoutesPage(options?: RestListOptions): Promise<RoutesPage> {
+        const { projectId, name } = this.named();
+        return this.api.listRoomRoutesPage({ projectId, roomName: name, ...options });
+    }
+
+    listFeeds(options?: RestListOptions): Promise<Feed[]> {
+        const { projectId, name } = this.named();
+        return this.api.listRoomFeeds(projectId, name, options);
+    }
+
+    listFeedsPage(options?: RestListOptions): Promise<FeedsPage> {
+        const { projectId, name } = this.named();
+        return this.api.listRoomFeedsPage(projectId, name, options);
+    }
+
+    async listMailboxes(options?: RestListOptions): Promise<Mailbox[]> {
+        return (await this.listMailboxesPage(options)).mailboxes;
+    }
+
+    listMailboxesPage({ count = 100, offset = 0, filter }: RestListOptions = {}): Promise<MailboxesPage> {
+        const { projectId, name } = this.named();
+        return this.api.listRoomMailboxesPage(projectId, name, { count, offset, filter });
+    }
+
+    async listIapSessions(): Promise<RoomIapSession[]> {
+        const result = await this.management<{ sessions: RoomIapSession[] }>("GET", ["iap-sessions"], { action: "list room IAP sessions" });
+        return result.sessions;
+    }
+
+    revokeIapSession(sessionId: string): Promise<void> {
+        return this.management("DELETE", ["iap-sessions", restComponent(sessionId)], { action: "revoke room IAP session", responseType: "void" });
+    }
+
+    createService(service: ServiceSpec): Promise<string> {
+        const { projectId, name } = this.named();
+        return this.api.createRoomService(projectId, name, service);
+    }
+
+    updateService(serviceId: string, service: ServiceSpec): Promise<void> {
+        const { projectId, name } = this.named();
+        return this.api.updateRoomService(projectId, name, serviceId, service);
+    }
+
+    getService(serviceId: string): Promise<ServiceSpec> {
+        const { projectId, name } = this.named();
+        return this.api.getRoomService(projectId, name, serviceId);
+    }
+
+    async getServiceByName(name: string): Promise<ServiceSpec> {
+        return normalizeServiceSpec(await this.management<ServiceSpec>("GET", ["services", "by-name", restComponent(name)], { action: "fetch room service" }));
+    }
+
+    async createServiceFromTemplate(template: string, values: Record<string, string>): Promise<ServiceSpec> {
+        return normalizeServiceSpec(await this.management<ServiceSpec>("POST", ["services"], { json: { template, values }, action: "create room service from template" }));
+    }
+
+    async updateServiceFromTemplate(serviceId: string, template: string, values: Record<string, string>): Promise<ServiceSpec> {
+        return normalizeServiceSpec(await this.management<ServiceSpec>("PUT", ["services", restComponent(serviceId)], { json: { template, values }, action: "update room service from template" }));
+    }
+
+    listServices(): Promise<ServiceSpec[]> {
+        const { projectId, name } = this.named();
+        return this.api.listRoomServices(projectId, name);
+    }
+
+    async listServicesPage({ count = 100, offset = 0 }: RestListOptions = {}): Promise<{ services: ServiceSpec[]; total: number }> {
+        const result = await this.management<{ services: ServiceSpec[]; total: number }>("GET", ["services"], {
+            query: { count, offset },
+            action: "list room services",
+        });
+        return { services: result.services.map(normalizeServiceSpec), total: result.total };
+    }
+
+    deleteService(serviceId: string): Promise<void> {
+        const { projectId, name } = this.named();
+        return this.api.deleteRoomService(projectId, name, serviceId);
+    }
+
+    listServiceTelemetry(serviceId: string, signal: ServiceTelemetrySignal): Promise<Record<string, unknown>[]> {
+        const { projectId, name } = this.named();
+        return this.api.listServiceTelemetry({ projectId, roomName: name, serviceId, signal });
+    }
+
+    async listStorageConnections(): Promise<StorageConnection[]> {
+        const result = await this.management<{ connections: StorageConnection[] }>("GET", ["storage-connections"], { action: "list room storage connections" });
+        return result.connections;
+    }
+
+    createStorageConnection(connection: StorageConnectionRequest): Promise<StorageConnection> {
+        return this.management("POST", ["storage-connections"], { json: { ...connection }, action: "create room storage connection" });
+    }
+
+    updateStorageConnection(connectionId: string, connection: StorageConnectionRequest): Promise<StorageConnection> {
+        return this.management("PUT", ["storage-connections", restComponent(connectionId)], { json: { ...connection }, action: "update room storage connection" });
+    }
+
+    deleteStorageConnection(connectionId: string): Promise<void> {
+        return this.management("DELETE", ["storage-connections", restComponent(connectionId)], { action: "delete room storage connection", responseType: "void" });
+    }
+
+    async listVolumes(): Promise<StorageVolume[]> {
+        const result = await this.management<{ volumes: StorageVolume[] }>("GET", ["volumes"], { action: "list room volumes" });
+        return result.volumes;
+    }
+
+    createVolume(volume: StorageVolumeCreate): Promise<StorageVolume> {
+        return this.management("POST", ["volumes"], { json: { ...volume }, action: "create room volume" });
+    }
+
+    deleteVolume(volumeId: string): Promise<StorageVolume> {
+        return this.management("DELETE", ["volumes", restComponent(volumeId)], { action: "delete room volume" });
+    }
+
+    expandVolume(volumeId: string, maxSizeMb: number): Promise<StorageVolume> {
+        return this.management("PATCH", ["volumes", restComponent(volumeId)], { json: { max_size_mb: maxSizeMb }, action: "expand room volume" });
+    }
+
+    async createScheduledTask(spec: ScheduledTaskSpec): Promise<string> {
+        const result = await this.management<{ task_id: string }>("POST", ["scheduled-tasks"], { json: { spec }, action: "create scheduled task" });
+        return result.task_id;
+    }
+
+    private configuredToken(): string | Promise<string> | undefined {
+        return this.target?.participantTokenProvider?.() ?? this.target?.participantToken;
+    }
+
+    private async participantCredential(): Promise<string | undefined> {
+        const configured = await this.configuredToken();
+        if (configured || !this.target) return configured;
+        const accountToken = await this.accessToken();
+        const current = this.connection;
+        if (current && current.accountToken === accountToken) {
+            const credential = await current.pending;
+            if (credential.expires > Date.now() + 15_000) return credential.token;
+        }
+        let connection = this.connection;
+        if (!connection || connection === current || connection.accountToken !== accountToken) {
+            connection = { accountToken, pending: this.connect().then(({ jwt }) => ({ token: jwt, expires: tokenExpiry(jwt) })) };
+            this.connection = connection;
+            connection.pending.catch(() => { if (this.connection === connection) this.connection = undefined; });
+        }
+        return (await connection.pending).token;
+    }
+
+    private async toolkitCredential(): Promise<string | undefined> {
+        return await this.configuredToken() ?? (this.target && await this.accessToken());
+    }
+
+    async listToolkits(): Promise<RoomToolkitDescription[]> {
+        const response = await this.send(`${this.url}/toolkits`, {
+            method: "GET", redirect: "error",
+        }, await this.toolkitCredential());
+        await checkToolkitResponse(response);
+        return ((await response.json()) as { toolkits: RoomToolkitDescription[] }).toolkits;
+    }
+
+    toolkit(name: string): RoomToolkitRestClient {
+        return new RoomToolkitRestClient(
+            `${this.url}/toolkits/${encodeURIComponent(restComponent(name))}/tools`,
+            this.send,
+            () => this.toolkitCredential(),
+        );
+    }
+
+    queue(name: string): RoomQueueRestClient {
+        return new RoomQueueRestClient(`${this.url}/queues/${encodeURIComponent(restComponent(name))}`, this.send,
+            () => this.participantCredential());
+    }
+}
+
+function toolkitError(status: number, code: string | undefined, message: string): RoomToolkitError {
+    return new RoomToolkitError(status, code, message);
+}
+
+async function checkToolkitResponse(response: Response): Promise<void> {
+    if (response.ok) return;
+    const failure = await response.json()
+        .then(value => (value as { error?: { code?: string; message?: string } } | null)?.error)
+        .catch(() => undefined);
+    throw toolkitError(response.status, failure?.code, failure?.message ?? `Toolkit request failed (HTTP ${response.status})`);
+}
+
+export class RoomToolkitRestClient {
+    constructor(
+        private readonly url: string,
+        private readonly send: RestSend,
+        private readonly credential: () => Promise<string | undefined>,
+    ) {}
+
+    async invoke(
+        tool: string,
+        input?: ToolkitInput,
+        { transport }: { transport?: ToolkitTransport } = {},
+    ): Promise<Content | AsyncIterable<Content>> {
+        const url = `${this.url}/${encodeURIComponent(restComponent(tool))}`;
+        let content: Content | AsyncIterable<Content>;
+        if (input == null) content = new EmptyContent();
+        else if (typeof input === "string") content = new TextContent({ text: input });
+        else if (Symbol.asyncIterator in input || typeof input.pack === "function") content = input as Content | AsyncIterable<Content>;
+        else content = new JsonContent({ json: input as Record<string, unknown> });
+        const token = await this.credential();
+        if (transport === "websocket" || (transport === undefined && isToolkitInputStream(content))) {
+            return toolkitResult(toolkitWebsocket(new URL(url), token, content, toolkitError), toolkitError);
+        }
+        if (isToolkitInputStream(content)) throw new TypeError("Streamed input requires WebSocket");
+        const response = await this.send(url, {
+            method: "POST", redirect: "error", body: toFetchBody(content.pack()),
+            headers: { "Content-Type": toolkitContentType, Accept: "text/event-stream" },
+        }, token);
+        await checkToolkitResponse(response);
+        if (!response.body || !response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+            await response.body?.cancel();
+            throw new RoomException("Expected a toolkit SSE response");
+        }
+        return toolkitResult(toolkitSse(response.body), toolkitError);
+    }
+}
+
+export class ManagedAgentRestClient {
+    private filesClient?: TargetFilesClient;
+
+    constructor(private readonly api: Meshagent, private readonly target: ManagedAgentRestTarget | undefined,
+        private readonly createFiles: () => TargetFilesClient,
+        private readonly request: <T>(method: string, segments: string[], json?: Record<string, unknown>) => Promise<T>) {}
+
+    private named(): ManagedAgentRestTarget {
+        if (!this.target) throw new TypeError("This operation requires a named agent on the MeshAgent API");
+        return this.target;
+    }
+
+    get files(): TargetFilesClient {
+        return this.filesClient ??= this.createFiles();
+    }
+
+    connect(options?: { email?: string }): Promise<AgentConnectionInfo> {
+        const { projectId, name } = this.named();
+        return this.api.connectAgent(projectId, name, options);
+    }
+
+    get(): Promise<ManagedAgent> {
+        const { projectId, name } = this.named();
+        return this.request("GET", [projectId, "agents", name]);
+    }
+
+    async update(configuration: Record<string, unknown>): Promise<void> {
+        const { projectId } = this.named();
+        return this.request("PUT", [projectId, "agents", (await this.get()).id], { configuration });
+    }
+
+    async delete(): Promise<void> {
+        const { projectId } = this.named();
+        return this.request("DELETE", [projectId, "agents", (await this.get()).id]);
+    }
+
+    listSessions(options?: { limit?: number }): Promise<RoomSession[]> {
+        const { projectId, name } = this.named();
+        return this.api.listRecentSingleAgentSessions(projectId, name, options);
+    }
+
+    listRoutes(options?: RestListOptions): Promise<Route[]> {
+        const { projectId, name } = this.named();
+        return this.api.listAgentRoutes({ projectId, agentName: name, ...options });
+    }
+
+    listRoutesPage(options?: RestListOptions): Promise<RoutesPage> {
+        const { projectId, name } = this.named();
+        return this.api.listAgentRoutesPage({ projectId, agentName: name, ...options });
+    }
+}
+
+export class RoomQueueRestClient {
+    constructor(private readonly url: string, private readonly sendRequest: RestSend,
+        private readonly credential: () => Promise<string | undefined>) {}
+
+    async send(message: Record<string, unknown>): Promise<void> {
+        const response = await this.sendRequest(this.url, {
+            method: "POST", redirect: "error", body: JSON.stringify(message), headers: { "Content-Type": "application/json" },
+        }, await this.credential());
+        await checkToolkitResponse(response);
+        await response.body?.cancel();
     }
 }

@@ -7,22 +7,8 @@ import { BinaryContent, EmptyContent, JsonContent, type Content } from "./respon
 const arrow = "application/vnd.apache.arrow.stream";
 type Collection = "datasets" | "sqlite";
 type Arguments = Record<string, unknown>;
-type Send = (url: string, init: RequestInit, participantToken?: string) => Promise<Response>;
+type Send = (url: string, init: RequestInit) => Promise<Response>;
 type WriteInput = { stream(): AsyncIterable<Content>; requestNext(): void; close(): void };
-
-export interface RoomDataScope {
-  projectId: string;
-  roomName: string;
-  participantToken?: string;
-}
-
-export class RoomDataClientFactory<T> {
-  constructor(private readonly create: (scope: RoomDataScope) => T) {}
-
-  forRoom(scope: RoomDataScope): T {
-    return this.create(scope);
-  }
-}
 
 type ResourceRoute = readonly [string, string, string];
 const tableRoutes: Readonly<Record<string, ResourceRoute>> = {
@@ -114,12 +100,11 @@ export class RoomDataHttpBackend {
   private readonly root: string;
 
   constructor(
-    baseUrl: string,
+    roomUrl: string,
     private readonly collection: Collection,
-    private readonly scope: RoomDataScope,
     private readonly send: Send,
   ) {
-    this.root = `${baseUrl.replace(/\/+$/, "")}/projects/${encodeURIComponent(scope.projectId)}/rooms/${encodeURIComponent(scope.roomName)}/${collection}`;
+    this.root = `${roomUrl}/${collection}`;
   }
 
   private async fetch(path: string, selectors: URLSearchParams, init: RequestInit): Promise<Response> {
@@ -127,7 +112,7 @@ export class RoomDataHttpBackend {
     const response = await this.send(this.root + path + (query ? `?${query}` : ""), {
       ...init,
       redirect: "error",
-    }, this.scope.participantToken);
+    });
     if (!response.ok) {
       const payload: unknown = await response.json().catch(() => undefined);
       const error = payload && typeof payload === "object" && "error" in payload ? payload.error : undefined;
