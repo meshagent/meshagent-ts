@@ -16,6 +16,79 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("service_spec_test", () => {
+    it("uses same-origin credentials for room and agent site resources", async () => {
+        const calls: string[] = [];
+        const api = new Meshagent({
+            baseUrl: "https://site.example",
+            token: "unrelated-account-token",
+            fetch: async (url, init) => {
+                const request = new URL(String(url));
+                calls.push(request.pathname);
+                expect(request.origin).to.equal("https://site.example");
+                expect(init?.credentials).to.equal("same-origin");
+                expect(new Headers(init?.headers).has("Authorization")).to.equal(false);
+                if (request.pathname.endsWith("/datasets")) return Response.json({ tables: ["events"] });
+                if (request.pathname.endsWith("/sqlite")) return Response.json({ databases: ["app"] });
+                if (request.pathname.endsWith("/files/report")) return new Response("report contents");
+                if (request.pathname.endsWith("/queues/jobs")) return Response.json({ ok: true });
+                return new Response('event: result\ndata: {"content":{"type":"text","text":"done"}}\n\n'
+                    + 'event: close\ndata: {"content":{"type":"control","method":"close"}}\n\n',
+                { headers: { "Content-Type": "text/event-stream" } });
+            },
+        });
+        const room = api.room();
+        expect(await room.datasets.listTables()).to.deep.equal(["events"]);
+        expect(await room.sqlite.listDatabases()).to.deep.equal(["app"]);
+        expect(await room.toolkit("helpers").invoke("echo", new TextContent({ text: "start" })))
+            .to.deep.equal(new TextContent({ text: "done" }));
+        await room.queue("jobs").send({ report: "start" });
+        expect(new TextDecoder().decode(await room.files.download("report"))).to.equal("report contents");
+        expect(new TextDecoder().decode(await api.agent().files.download("report"))).to.equal("report contents");
+        expect(calls).to.deep.equal([
+            "/.well-known/meshagent/room/datasets",
+            "/.well-known/meshagent/room/sqlite",
+            "/.well-known/meshagent/room/toolkits/helpers/tools/echo",
+            "/.well-known/meshagent/room/queues/jobs",
+            "/.well-known/meshagent/room/files/report",
+            "/.well-known/meshagent/agent/files/report",
+        ]);
+    });
+
+    it("reuses a participant credential for queues and uses the account credential for toolkits", async () => {
+        let exchanges = 0;
+        let accountToken = "account-token";
+        let participant = "";
+        const api = new Meshagent({
+            baseUrl: "https://api.example",
+            tokenProvider: () => accountToken,
+            fetch: async (url, init) => {
+                const authorization = new Headers(init?.headers).get("Authorization");
+                if (String(url).endsWith("/connect")) {
+                    ++exchanges;
+                    expect(authorization).to.equal(`Bearer ${accountToken}`);
+                    participant = `header.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1_000) + 600, accountToken })).toString("base64url")}.signature`;
+                    return Response.json({ jwt: participant, room_name: "support", project_id: "project", room_url: "wss://api.example/rooms/support" });
+                }
+                if (String(url).endsWith("/toolkits")) {
+                    expect(authorization).to.equal(`Bearer ${accountToken}`);
+                    return Response.json({ toolkits: [] });
+                }
+                expect(authorization).to.equal(`Bearer ${participant}`);
+                return Response.json({ ok: true });
+            },
+        });
+        const room = api.room({ name: "support", projectId: "project" });
+        const queue = room.queue("jobs");
+        await Promise.all([room.listToolkits(), queue.send({}), queue.send({})]);
+        expect(await room.listToolkits()).to.deep.equal([]);
+        expect(exchanges).to.equal(1);
+        accountToken = "another-account-token";
+        expect(await room.listToolkits()).to.deep.equal([]);
+        expect(exchanges).to.equal(1);
+        await Promise.all([queue.send({}), queue.send({})]);
+        expect(exchanges).to.equal(2);
+    });
+
     it("exchanges binary content over the toolkit WebSocket before input closes", async () => {
         const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
         await once(server, "listening");
@@ -38,7 +111,8 @@ describe("service_spec_test", () => {
                 await firstDelivered;
                 yield new TextContent({ text: "last" });
             }
-            const response = await client.invokeRoomToolkit("project", "room", "room-token", "helpers", "echo", input());
+            const toolkit = client.room({ name: "room", projectId: "project", participantToken: "room-token" }).toolkit("helpers");
+            const response = await toolkit.invoke("echo", input());
             if (!(Symbol.asyncIterator in response)) throw new Error("Expected a stream");
             const chunks = [];
             for await (const chunk of response) {
@@ -82,12 +156,14 @@ describe("service_spec_test", () => {
         };
         expect(await client.createRoomService("project", "room", manifest)).to.equal("service-1");
         expect(JSON.parse(String(requests[0].init?.body))).to.deep.equal({ ...manifest, enabled: true });
-        const listed = await client.listRoomToolkits("project", "room name", "participant-token");
+        const room = client.room({ name: "room name", projectId: "project", participantToken: "participant-token" });
+        const listed = await room.listToolkits();
         expect(listed[0].tools).to.deep.equal([tool]);
-        expect(await client.invokeRoomToolkit("project", "room name", "participant-token", "helpers", "echo", { x: 1 }))
+        const toolkit = room.toolkit("helpers");
+        expect(await toolkit.invoke("echo", { x: 1 }))
             .to.deep.equal(new TextContent({ text: "result" }));
         try {
-            await client.invokeRoomToolkit("project", "room name", "participant-token", "helpers", "deny", {});
+            await toolkit.invoke("deny", {});
             expect.fail("Expected a permission denial");
         } catch (error) {
             expect(error).to.be.instanceOf(RoomToolkitError);

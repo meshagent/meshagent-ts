@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { Table, tableFromArrays, tableToIPC } from "apache-arrow";
 import { Meshagent, RoomClient, RoomServerException, WebSocketClientProtocol } from "../index.js";
 
-const scope = { projectId: "project", roomName: "room" };
+const scope = { projectId: "project", name: "room" };
 const root = "https://api.example/projects/project/rooms/room";
 const arrow = "application/vnd.apache.arrow.stream";
 
@@ -17,8 +17,8 @@ describe("HTTP room data clients", () => {
         return Response.json(String(input).includes("/datasets?") ? { tables: ["messages"] } : { databases: ["db"] });
       },
     });
-    assert.deepEqual(await meshagent.datasets.forRoom(scope).listTables({ namespace: ["team", "reports"] }), ["messages"]);
-    assert.deepEqual(await meshagent.sqlite.forRoom({ ...scope, participantToken: "participant" }).listDatabases(), ["db"]);
+    assert.deepEqual(await meshagent.room(scope).datasets.listTables({ namespace: ["team", "reports"] }), ["messages"]);
+    assert.deepEqual(await meshagent.room({ ...scope, participantToken: "participant" }).sqlite.listDatabases(), ["db"]);
     assert.deepEqual(calls, [
       [root + "/datasets?namespace=team&namespace=reports", "Bearer oauth"],
       [root + "/sqlite", "Bearer participant"],
@@ -47,8 +47,8 @@ describe("HTTP room data clients", () => {
       });
       const options = { query: "SELECT value FROM messages", namespace: ["team"] };
       const rows = (collection === "datasets"
-        ? meshagent.datasets.forRoom(scope).sqlStream(options)
-        : meshagent.sqlite.forRoom(scope).sqlStream({ ...options, database: "db" }))[Symbol.asyncIterator]();
+        ? meshagent.room(scope).datasets.sqlStream(options)
+        : meshagent.room(scope).sqlite.sqlStream({ ...options, database: "db" }))[Symbol.asyncIterator]();
       try {
         assert.equal((await rows.next()).value.getChild("value")!.get(0), 1);
         output.enqueue(all.slice(prefix.length));
@@ -79,7 +79,7 @@ describe("HTTP room data clients", () => {
         return Response.json({ error: { code: 25, message: "Denied" } }, { status: 403 });
       },
     });
-    const sqlite = meshagent.sqlite.forRoom(scope);
+    const sqlite = meshagent.room(scope).sqlite;
     const prepared = await sqlite.openSqlQuery({ database: "db", query: "SELECT 7" });
     assert.equal(prepared.queryId, "prepared");
     const rows = [];
@@ -134,7 +134,7 @@ describe("HTTP room data clients", () => {
         return new Response(null, { status: 204 });
       },
     });
-    await meshagent.datasets.forRoom(scope).createTableFromArrowBatches({ name: "messages", batches: batches() });
+    await meshagent.room(scope).datasets.createTableFromArrowBatches({ name: "messages", batches: batches() });
   });
 
   it("reads multipart watch metadata across HTTP chunks and cancels after the caller stops", async () => {
@@ -154,7 +154,7 @@ describe("HTTP room data clients", () => {
         return new Response(stream, { headers: { "Content-Type": "multipart/mixed; boundary=events" } });
       },
     });
-    for await (const event of meshagent.datasets.forRoom(scope).watchTable({ table: "messages" })) {
+    for await (const event of meshagent.room(scope).datasets.watchTable({ table: "messages" })) {
       assert.equal(event.kind, "ready");
       assert.equal(event.version, 3);
       break;
@@ -177,8 +177,8 @@ for (const transport of ["http", "protocol"] as const) {
       }),
     }) : undefined;
     if (room) await room.start();
-    const datasets = room?.datasets ?? api.datasets.forRoom(scope);
-    const sqlite = room?.sqlite ?? api.sqlite.forRoom(scope);
+    const datasets = room?.datasets ?? api.room(scope).datasets;
+    const sqlite = room?.sqlite ?? api.room(scope).sqlite;
     const namespace = ["sdk-ts", transport];
     try {
       await datasets.createTableFromArrowTable({
