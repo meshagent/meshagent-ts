@@ -54,7 +54,7 @@ describe("service_spec_test", () => {
         ]);
     });
 
-    it("shares a participant credential across direct room calls", async () => {
+    it("reuses a participant credential for queues and uses the account credential for toolkits", async () => {
         let exchanges = 0;
         let accountToken = "account-token";
         let participant = "";
@@ -69,16 +69,23 @@ describe("service_spec_test", () => {
                     participant = `header.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1_000) + 600, accountToken })).toString("base64url")}.signature`;
                     return Response.json({ jwt: participant, room_name: "support", project_id: "project", room_url: "wss://api.example/rooms/support" });
                 }
+                if (String(url).endsWith("/toolkits")) {
+                    expect(authorization).to.equal(`Bearer ${accountToken}`);
+                    return Response.json({ toolkits: [] });
+                }
                 expect(authorization).to.equal(`Bearer ${participant}`);
-                return Response.json(String(url).endsWith("/toolkits") ? { toolkits: [] } : { ok: true });
+                return Response.json({ ok: true });
             },
         });
         const room = api.room({ name: "support", projectId: "project" });
-        await Promise.all([room.listToolkits(), room.queue("jobs").send({})]);
+        const queue = room.queue("jobs");
+        await Promise.all([room.listToolkits(), queue.send({}), queue.send({})]);
         expect(await room.listToolkits()).to.deep.equal([]);
         expect(exchanges).to.equal(1);
         accountToken = "another-account-token";
         expect(await room.listToolkits()).to.deep.equal([]);
+        expect(exchanges).to.equal(1);
+        await Promise.all([queue.send({}), queue.send({})]);
         expect(exchanges).to.equal(2);
     });
 
