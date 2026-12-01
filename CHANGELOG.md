@@ -1,3 +1,24 @@
+## [0.59.3]
+- Stability
+
+## [0.59.2]
+- Stability
+
+## [0.59.1]
+- Stability
+
+## [0.59.0]
+
+- Added room- and managed-agent-scoped REST clients for files, datasets, SQLite, services, routes, storage, sessions, scheduled tasks, queues, and toolkits.
+- Added typed mailbox APIs for sending messages and reading deliveries and delivery events. The JavaScript client also exports mailbox support.
+- Added typed toolkit SSE/WebSocket streaming with streamed inputs, outputs, and structured errors.
+- Added HTTP room-data support for dataset and SQLite operations, Arrow streaming, multipart uploads, and table watches.
+- Added site-scoped file targets and typed storage, scheduled-script, and room-management models.
+- Removed unscoped top-level file access. Use the `files` property on a room or managed-agent client.
+
+## [0.58.2]
+- Updated TypeScript `listVersions` to transparently fetch paginated dataset histories while preserving oldest-to-newest results and validating pagination cursors.
+
 ## [0.58.1]
 - Managed Agent route specifications now support IAP-protected file content while continuing to reject service-port options.
 

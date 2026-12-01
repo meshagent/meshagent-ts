@@ -2051,15 +2051,38 @@ export class DatasetsClient {
     namespace?: string[];
     branch?: string;
   }): Promise<TableVersion[]> {
-    const response = await this.invoke("list_versions", {
-      table,
-      namespace: namespace ?? null,
-      branch: branch ?? null,
-    });
-    if (!(response instanceof JsonContent) || !Array.isArray(response.json.versions)) {
-      throw this._unexpectedResponseError("list_versions");
+    const operation = "list_versions";
+    const input = { table, namespace: namespace ?? null, branch: branch ?? null };
+    const versions: TableVersion[] = [];
+    let beforeVersion: number | null = null;
+    while (true) {
+      let response: JsonContent | null;
+      try {
+        response = await this.invoke(operation, { ...input, page_size: 100, before_version: beforeVersion });
+      } catch (error) {
+        if (beforeVersion !== null || !(error instanceof RoomServerException) || error.code !== 1002
+          || error.message !== "dataset tools do not accept additional properties") {
+          throw error;
+        }
+        response = await this.invoke(operation, input);
+      }
+      if (!(response instanceof JsonContent) || !Array.isArray(response.json.versions)) {
+        throw this._unexpectedResponseError(operation);
+      }
+      for (const version of response.json.versions) {
+        versions.push(tableVersionFromJson(version));
+      }
+      const cursor = response.json.next_before_version;
+      if (cursor == null) {
+        return versions.sort((a, b) => a.version - b.version);
+      }
+      if (typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor <= 0
+        || response.json.versions.length === 0 || cursor !== versions[versions.length - 1].version
+        || (beforeVersion !== null && cursor >= beforeVersion)) {
+        throw this._unexpectedResponseError(operation);
+      }
+      beforeVersion = cursor;
     }
-    return response.json.versions.map((version) => tableVersionFromJson(version));
   }
 
   public async createIndex({ table, config, namespace, branch }: {
