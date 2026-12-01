@@ -135,18 +135,22 @@ class FakeDatasetsRoom {
         return new JsonContent({ json: { status: "cancelling" } });
       case "count":
         return new JsonContent({ json: { count: 3 } });
-      case "list_versions":
+      case "list_versions": {
+        const input = params.input as Record<string, unknown>;
+        const firstPage = input.before_version === null;
         return new JsonContent({
           json: {
             versions: [
               {
-                version: 1,
+                version: firstPage ? 8 : 1,
                 timestamp: "2025-01-01T00:00:00Z",
                 metadata_json: JSON.stringify({ kind: "demo" }),
               },
             ],
+            next_before_version: firstPage ? 8 : null,
           },
         });
+      }
       case "list_indexes":
         return new JsonContent({
           json: {
@@ -513,7 +517,7 @@ describe("datasets_client_unit_test", () => {
     expect(count).to.equal(3);
 
     const versions = await client.listVersions({ table: "records", namespace: ["team"], branch: "exp" });
-    expect(versions).to.have.length(1);
+    expect(versions.map((version) => version.version)).to.deep.equal([1, 8]);
     expect(versions[0].metadata).to.deep.equal({ kind: "demo" });
 
     const branches = await client.listBranches({ namespace: ["team"] });
@@ -579,12 +583,14 @@ describe("datasets_client_unit_test", () => {
       version: 7,
     });
 
-    const listVersionsCall = room.invokeCalls.find((call) => call.tool === "list_versions");
-    expect(listVersionsCall?.input).to.deep.equal({
+    const listVersionsCalls = room.invokeCalls.filter((call) => call.tool === "list_versions");
+    expect(listVersionsCalls.map((call) => call.input)).to.deep.equal([null, 8].map((beforeVersion) => ({
       table: "records",
       namespace: ["team"],
       branch: "exp",
-    });
+      page_size: 100,
+      before_version: beforeVersion,
+    })));
 
     const listIndexesCall = room.invokeCalls.find((call) => call.tool === "list_indexes");
     expect(listIndexesCall?.input).to.deep.equal({
