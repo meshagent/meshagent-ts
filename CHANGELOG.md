@@ -1,3 +1,14 @@
+## [0.59.4]
+- Added loopback- and same-origin-only room WebSocket proxying through `attachLocalRoomWebSocketProxy`, with invalid and remote callers rejected.
+- Updated generated development templates to bind to `127.0.0.1` and use the local-only proxy entry point.
+- Improved proxy URL parsing and HTTP status responses, including explicit 403 handling.
+- React room connections now refresh authorization on reconnect without capturing stale authorization callbacks.
+- React authentication now defaults to the HTTPS MeshAgent API endpoint.
+- React trace filtering is cycle-safe, trace-aware, and exported for reuse.
+- Tailwind chat components now expose stable CSS hooks and support presentation-only user display names.
+- Bounded nested tool-argument traversal in Tailwind chat status rendering.
+- Added `jsdom` 29.1.1 and `react-dom` 19.1.8 development dependencies.
+
 ## [0.59.3]
 - Stability
 
