@@ -1,3 +1,6 @@
+## [0.59.5]
+- Stability
+
 ## [0.59.4]
 - Added loopback- and same-origin-only room WebSocket proxying through `attachLocalRoomWebSocketProxy`, with invalid and remote callers rejected.
 - Updated generated development templates to bind to `127.0.0.1` and use the local-only proxy entry point.
