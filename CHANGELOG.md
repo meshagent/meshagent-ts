@@ -1,3 +1,6 @@
+## [0.60.3]
+- Stability
+
 ## [0.60.2]
 - Added Streamdown-based streaming Markdown rendering, incomplete-fence handling, customizable syntax highlighting, Prism exports, and highlighted file previews.
 - Improved chat timelines with relative timestamps, message grouping, processing status, cancellation, byte/line progress, smooth bottom-following, and virtualized scroll restoration.
