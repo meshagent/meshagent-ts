@@ -1,3 +1,10 @@
+## [0.60.2]
+- Added Streamdown-based streaming Markdown rendering, incomplete-fence handling, customizable syntax highlighting, Prism exports, and highlighted file previews.
+- Improved chat timelines with relative timestamps, message grouping, processing status, cancellation, byte/line progress, smooth bottom-following, and virtualized scroll restoration.
+- Added a room todo-assistant scaffold with React chat UI, managed-agent configuration, room toolkit access, and WebSocket messaging.
+- Added `streamdown` ^2.8.1 and React/React DOM ^19.1.8; removed `react-markdown` ^10.1.0, `rehype-highlight` ^7.0.2, `rehype-sanitize` ^6.0.0, and `remark-gfm` ^4.0.1.
+- Replaced `@kayahr/text-encoding` ^2.0.0 with native `TextEncoder` and `TextDecoder`; runtimes without these globals now require a polyfill.
+
 ## [0.60.1]
 - Added a dedicated `@meshagent/meshagent-tailwind/chat` entry point with ESM, CommonJS, and TypeScript support that keeps meeting and LiveKit dependencies out of chat bundles.
 - Added HTTP room toolkit transport support to the TypeScript client with native content negotiation and packed-content fallback.
