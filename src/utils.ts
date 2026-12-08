@@ -1,7 +1,5 @@
 // utils.ts
 
-import { TextDecoder, TextEncoder } from "@kayahr/text-encoding";
-
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 

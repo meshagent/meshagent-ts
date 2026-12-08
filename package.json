@@ -51,7 +51,6 @@
         "typescript": "^5.8.2"
     },
     "dependencies": {
-        "@kayahr/text-encoding": "^2.0.0",
         "apache-arrow": "^21.0.0",
         "base-64": "^1.0.0",
         "isomorphic-ws": "^5.0.0",
