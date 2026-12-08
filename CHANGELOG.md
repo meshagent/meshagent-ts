@@ -1,3 +1,8 @@
+## [0.60.1]
+- Added a dedicated `@meshagent/meshagent-tailwind/chat` entry point with ESM, CommonJS, and TypeScript support that keeps meeting and LiveKit dependencies out of chat bundles.
+- Added HTTP room toolkit transport support to the TypeScript client with native content negotiation and packed-content fallback.
+- Added JavaScript website and SQLite todo-app project templates; the todo-app template uses `esbuild` `0.28.0`.
+
 ## [0.60.0]
 - Stability
 
