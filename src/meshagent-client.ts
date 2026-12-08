@@ -9,7 +9,7 @@ import { SqliteClient } from "./sqlite-client.js";
 import { RoomDataHttpBackend } from "./room-data.js";
 import type { FileRole, FilesTargetKind, MeshagentDeploymentConfig, TargetFilesClient } from "./files-client.js";
 import { EmptyContent, type Content, JsonContent, TextContent } from "./response.js";
-import { isToolkitInputStream, toolkitContentType, toolkitResult, toolkitSse, toolkitWebsocket } from "./toolkit-stream.js";
+import { isToolkitInputStream, toolkitContentType, toolkitHttpRequest, toolkitHttpResult, toolkitResult, toolkitSse, toolkitWebsocket } from "./toolkit-stream.js";
 
 export type ProjectRole =
     | "member"
@@ -3774,7 +3774,7 @@ type RestListOptions = { count?: number; offset?: number; filter?: string };
 type RoomUpdateOptions = { name?: string; metadata?: Record<string, unknown>; annotations?: Record<string, string> };
 
 type ToolkitInput = Content | AsyncIterable<Content> | Record<string, unknown> | string;
-type ToolkitTransport = "sse" | "websocket";
+type ToolkitTransport = "http" | "sse" | "websocket";
 
 function restComponent(value: string | undefined): string {
     if (!value || value === "." || value === "..") throw new TypeError("A valid resource name is required");
@@ -4069,6 +4069,14 @@ export class RoomToolkitRestClient {
             return toolkitResult(toolkitWebsocket(new URL(url), token, content, toolkitError), toolkitError);
         }
         if (isToolkitInputStream(content)) throw new TypeError("Streamed input requires WebSocket");
+        if (transport === "http") {
+            const { headers, body } = toolkitHttpRequest(content);
+            const response = await this.send(url, {
+                method: "POST", redirect: "error", body: toFetchBody(body), headers: { ...headers, Accept: "*/*" },
+            }, token);
+            await checkToolkitResponse(response);
+            return toolkitHttpResult(response);
+        }
         const response = await this.send(url, {
             method: "POST", redirect: "error", body: toFetchBody(content.pack()),
             headers: { "Content-Type": toolkitContentType, Accept: "text/event-stream" },
