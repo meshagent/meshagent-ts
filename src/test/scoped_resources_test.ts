@@ -1,10 +1,33 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { WebSocketServer } from "ws";
-import { BinaryContent, Meshagent, RoomToolkitError } from "../index.js";
+import { BinaryContent, FileContent, LinkContent, Meshagent, RoomToolkitError } from "../index.js";
 import { packMessage } from "../utils.js";
 
 describe("Scoped room and agent management", () => {
+    it("uses native HTTP for toolkit files and links", async () => {
+        const api = new Meshagent({ baseUrl: "https://example.test", token: "oauth-token", fetch: async (url, init) => {
+            const headers = new Headers(init?.headers);
+            assert.equal(init?.method, "POST");
+            assert.equal(headers.get("Accept"), "*/*");
+            if (String(url).endsWith("/file")) {
+                assert.equal(headers.get("Content-Type"), "image/png");
+                assert.equal(headers.get("Content-Disposition"), "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.png");
+                assert.deepEqual(new Uint8Array(init?.body as ArrayBuffer), new Uint8Array([0, 255]));
+                return new Response(new Uint8Array([1, 2]), { headers: {
+                    "Content-Type": "image/png", "Content-Disposition": "inline; filename*=UTF-8''r%C3%A9sum%C3%A9.png",
+                } });
+            }
+            assert.equal(headers.get("Content-Type"), "application/json");
+            return Response.json({ linkset: [{ item: [{ href: "https://example.test/file", title: "File" }] }] },
+                { headers: { "Content-Type": "application/linkset+json" } });
+        } });
+        const toolkit = api.room({ projectId: "p", name: "room" }).toolkit("helpers");
+        const file = await toolkit.invoke("file", new FileContent({ name: "résumé.png", mimeType: "image/png", data: new Uint8Array([0, 255]) }), { transport: "http" });
+        assert.deepEqual(file, new FileContent({ name: "résumé.png", mimeType: "image/png", data: new Uint8Array([1, 2]) }));
+        assert.deepEqual(await toolkit.invoke("link", {}, { transport: "http" }), new LinkContent({ url: "https://example.test/file", name: "File" }));
+    });
+
     it("uses the selected resource for telemetry, storage volumes, and routes", async () => {
         const api = new Meshagent({ baseUrl: "https://example.test", token: "oauth-token", fetch: async (resource, init) => {
             assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer oauth-token");

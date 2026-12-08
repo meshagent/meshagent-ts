@@ -1,11 +1,65 @@
 import WebSocket from "isomorphic-ws";
-import { ControlContent, type Content, unpackContentParts } from "./response.js";
+import {
+    BinaryContent, ControlContent, type Content, EmptyContent, ErrorContent, FileContent,
+    JsonContent, LinkContent, TextContent, unpackContentParts,
+} from "./response.js";
 import { unpackMessage } from "./utils.js";
 
 export const toolkitContentType = "application/vnd.meshagent.tool-content";
 const maxEventSize = 4 * 1024 * 1024;
 type Frame = [Record<string, any>, Uint8Array];
 type ToolError = (status: number, code: string | undefined, message: string) => Error;
+
+export function toolkitHttpRequest(input: Content): { headers: Record<string, string>; body: Uint8Array | string } {
+    if (input instanceof JsonContent) {
+        return { headers: { "Content-Type": "application/json" }, body: JSON.stringify(input.json) };
+    }
+    if (input instanceof TextContent) {
+        return { headers: { "Content-Type": "text/plain; charset=utf-8" }, body: input.text };
+    }
+    if (input instanceof FileContent) {
+        const filename = encodeURIComponent(input.name).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16)}`);
+        return {
+            headers: { "Content-Type": input.mimeType, "Content-Disposition": `attachment; filename*=UTF-8''${filename}` },
+            body: input.data,
+        };
+    }
+    if (input instanceof BinaryContent && Object.keys(input.headers).length === 0) {
+        return { headers: { "Content-Type": "application/octet-stream" }, body: input.data };
+    }
+    return { headers: { "Content-Type": toolkitContentType }, body: input.pack() };
+}
+
+export async function toolkitHttpResult(response: Response): Promise<Content> {
+    if (response.status === 204) return new EmptyContent();
+    const mediaType = response.headers.get("Content-Type")?.split(";", 1)[0].toLowerCase();
+    const filename = /(?:^|;)\s*filename\*=UTF-8''([^;]+)/i.exec(response.headers.get("Content-Disposition") ?? "")?.[1];
+    if (filename && mediaType) {
+        return new FileContent({ name: decodeURIComponent(filename), mimeType: mediaType, data: new Uint8Array(await response.arrayBuffer()) });
+    }
+    switch (mediaType) {
+        case "application/json": {
+            const json = await response.json();
+            if (typeof json !== "object" || json === null || Array.isArray(json)) {
+                throw new Error("Invalid toolkit JSON response");
+            }
+            return new JsonContent({ json: json as Record<string, unknown> });
+        }
+        case "text/plain": return new TextContent({ text: await response.text() });
+        case "application/octet-stream": return new BinaryContent({ data: new Uint8Array(await response.arrayBuffer()) });
+        case "application/linkset+json": {
+            const { linkset } = await response.json() as { linkset: { item: { href: string; title?: string }[] }[] };
+            const { href, title } = linkset[0].item[0];
+            return new LinkContent({ url: href, name: title ?? "" });
+        }
+        case "application/problem+json": {
+            const { detail, code } = await response.json() as { detail: string; code?: number };
+            return new ErrorContent({ text: detail, code });
+        }
+        case toolkitContentType: return unpackContentParts(...unpackMessage(new Uint8Array(await response.arrayBuffer())));
+        default: throw new Error("Unexpected toolkit HTTP response media type");
+    }
+}
 
 export async function* toolkitSse(body: ReadableStream<Uint8Array>): AsyncGenerator<Frame> {
     const reader = body.getReader();
