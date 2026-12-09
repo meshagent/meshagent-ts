@@ -452,7 +452,7 @@ describe("service_spec_test", () => {
 
         expect(savedServiceJson?.container).to.deep.equal({
             image: "meshagent/example",
-            run_as: { email: "agent@example.com", scopes: ["secrets:proxy"] },
+            run_as: { email: "agent@example.com", scopes: ["*"] },
             environment: [{ name: "TOKEN", secret: { id: "secret-1" } }],
         });
     });

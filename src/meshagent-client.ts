@@ -541,7 +541,7 @@ export interface ServiceMetadata {
 
 export interface ServiceRunAs {
     email: string;
-    scopes?: string[] | null;
+    scopes?: string[] | "*" | null;
 }
 
 export interface ContainerSpec {
@@ -874,8 +874,6 @@ function validateServiceSpec(service: ServiceSpec): void {
     }
 }
 
-const defaultServiceRunAsScopes = ["secrets:proxy"];
-
 function normalizeServiceRunAs(runAs: ServiceRunAs | null | undefined): ServiceRunAs | null | undefined {
     if (runAs == null) {
         return runAs;
@@ -886,7 +884,10 @@ function normalizeServiceRunAs(runAs: ServiceRunAs | null | undefined): ServiceR
         throw new Error("container.run_as.email is required");
     }
 
-    const scopes = runAs.scopes == null ? defaultServiceRunAsScopes : runAs.scopes;
+    const scopes = runAs.scopes == null || runAs.scopes === "*" ? ["*"] : runAs.scopes;
+    if (!Array.isArray(scopes)) {
+        throw new Error("container.run_as.scopes must be a list or '*'");
+    }
     const normalizedScopes: string[] = [];
     for (const scope of scopes) {
         const normalized = scope.trim();
@@ -898,7 +899,7 @@ function normalizeServiceRunAs(runAs: ServiceRunAs | null | undefined): ServiceR
 
     return {
         email,
-        scopes: normalizedScopes.length === 0 ? [...defaultServiceRunAsScopes] : normalizedScopes,
+        scopes: normalizedScopes,
     };
 }
 
