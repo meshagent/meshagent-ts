@@ -618,14 +618,19 @@ export interface PythonToolSpec {
     entrypoint?: string | null;
 }
 
+export type ToolkitConnection = {
+    base_url: string;
+    use_proxy_secret?: string | null;
+    headers?: { name: string; value?: string | null; secret?: SecretValue | null; prefix?: string }[];
+} | {
+    auth: "run_as";
+    base_path: string;
+};
+
 export interface ToolkitServiceSpec {
     tools: PythonToolSpec[];
     run_as?: ServiceRunAs | null;
-    connections?: Record<string, {
-        base_url: string;
-        use_proxy_secret?: string | null;
-        headers?: { name: string; value?: string | null; secret?: SecretValue | null; prefix?: string }[];
-    }>;
+    connections?: Record<string, ToolkitConnection>;
     environment?: { name: string; value?: string | null; secret?: SecretValue | null }[];
 }
 
