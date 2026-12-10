@@ -1,3 +1,7 @@
+## [0.61.1]
+- Added wildcard `run_as` scopes with normalization and serialization support.
+- Added typed toolkit connection variants for external URLs and authenticated MeshAgent `run_as` connections.
+
 ## [0.61.0]
 - Stability
 
