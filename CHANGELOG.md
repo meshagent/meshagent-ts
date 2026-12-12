@@ -1,3 +1,6 @@
+## [0.61.2]
+- Added a WASI Code Mode component build using `@bytecodealliance/componentize-js` 0.19.3 and `@bytecodealliance/preview2-shim` 0.32.0.
+
 ## [0.61.1]
 - Added wildcard `run_as` scopes with normalization and serialization support.
 - Added typed toolkit connection variants for external URLs and authenticated MeshAgent `run_as` connections.
