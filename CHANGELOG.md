@@ -1,3 +1,6 @@
+## [0.61.3]
+- Breaking: removed the WASI Code Mode JavaScript component and Node/npm componentization build path; Codex packaging now uses the native Code Mode host.
+
 ## [0.61.2]
 - Added a WASI Code Mode component build using `@bytecodealliance/componentize-js` 0.19.3 and `@bytecodealliance/preview2-shim` 0.32.0.
 
