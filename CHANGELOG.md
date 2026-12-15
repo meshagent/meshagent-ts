@@ -1,3 +1,6 @@
+## [0.61.4]
+- Stability
+
 ## [0.61.3]
 - Breaking: removed the WASI Code Mode JavaScript component and Node/npm componentization build path; Codex packaging now uses the native Code Mode host.
 
