@@ -1,3 +1,6 @@
+## [0.62.0]
+- Added `room_pool_manager` and `network_admin` to NodeJS/TypeScript project-role types, validation, and project-member role handling.
+
 ## [0.61.5]
 - Stability
 
