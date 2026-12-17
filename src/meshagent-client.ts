@@ -18,6 +18,8 @@ export type ProjectRole =
     | "room_creator"
     | "room_inventory"
     | "room_manager"
+    | "room_pool_manager"
+    | "network_admin"
     | "session_inventory"
     | "agent_creator"
     | "agent_inventory"
@@ -1766,6 +1768,8 @@ export class Meshagent {
                       item === "admin" ||
                       item === "developer" ||
                       item === "room_creator" ||
+                      item === "room_pool_manager" ||
+                      item === "network_admin" ||
                       item === "agent_creator" ||
                       item === "mailbox_creator" ||
                       item === "route_creator" ||
@@ -1820,6 +1824,8 @@ export class Meshagent {
                   item === "room_creator" ||
                   item === "room_inventory" ||
                   item === "room_manager" ||
+                  item === "room_pool_manager" ||
+                  item === "network_admin" ||
                   item === "session_inventory" ||
                   item === "agent_creator" ||
                   item === "agent_inventory" ||

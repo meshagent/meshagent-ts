@@ -73,13 +73,13 @@ describe("client_profile_test", () => {
 
     it("preserves project member profile fields and user_profile_editor role", async () => {
         const originalFetch = globalThis.fetch;
-        globalThis.fetch = (async () => jsonResponse({ users: [{ user: { id: "user-1", email: "ada@example.test", metadata: { active: true }, annotations: { department: "research" } }, direct_roles: ["member", "user_profile_editor"] }] })) as typeof fetch;
+        globalThis.fetch = (async () => jsonResponse({ users: [{ user: { id: "user-1", email: "ada@example.test", metadata: { active: true }, annotations: { department: "research" } }, direct_roles: ["member", "user_profile_editor", "room_pool_manager", "network_admin"] }] })) as typeof fetch;
         try {
             const client = new Meshagent({ baseUrl: "http://example.test", token: "test-token" });
             const members = await client.getUsersInProject("project-1");
             expect(members[0].metadata).to.deep.equal({ active: true });
             expect(members[0].annotations).to.deep.equal({ department: "research" });
-            expect(members[0].directRoles).to.deep.equal(["member", "user_profile_editor"]);
+            expect(members[0].directRoles).to.deep.equal(["member", "user_profile_editor", "room_pool_manager", "network_admin"]);
         } finally {
             globalThis.fetch = originalFetch;
         }
